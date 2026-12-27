@@ -1,0 +1,1067 @@
+% !TeX root = standalone.tex
+% ============================================================
+% Week 01 教材章节正文
+% 《金融智能体设计》—— 金融智能体导论：从裸模型到智能投资顾问 v0
+% 本文件只包含从 \chapter 开始的章节正文，不含导言区
+% ============================================================
+
+\chapter{金融智能体导论：从裸模型到智能投资顾问~v0}
+\label{chap:week01}
+
+近年来，大语言模型（Large Language Model, LLM）在自然语言理解与生成方面展现出显著能力，引发了一个自然的问题：通用大语言模型能否直接胜任金融投资顾问的工作？本章作为全书的开篇，将从这一核心问题出发，通过一个贯穿全课程的客户案例，让读者亲身体验裸模型在金融决策场景中的能力与局限，进而理解为什么需要花费十二章的篇幅来构建一个真正的金融智能体。
+
+本章涵盖四节（四个课时）内容。第一节展示智能投资顾问的最终形态并引入贯穿全书的客户案例（后简称``贯穿案例''），第二节动手搭建裸模型版本并系统暴露其局限，第三节建立从模型到智能体的范式认知与组件地图，第四节绘制双主线课程地图并完成项目立项。
+%读者在本章结束时将获得一个可运行的智能投资顾问 v0 版本——它直接调用大语言模型，不接入任何外部工具、知识库或复杂工作流，{\color{red}但其模块化代码结构为后续十二章的持续迭代保留了清晰的扩展接口。@是不是这样？应该不准确@}
+{\color{blue}
+读者在本章结束时将获得一个可运行的智能投资顾问 v0 版本。它直接调用大语言模型，不接入外部工具、知识库或复杂工作流，用于观察模型在金融问答中的表现与局限。代码将配置检查、消息组织和模型调用分别编写，便于读者理解基本处理过程，并为后续章节逐步引入提示模板、会话管理和工具调用打下基础。
+}
+
+% ============================================================
+% 第一节课
+% ============================================================
+\section{金融智能体的终点图景与贯穿案例引入}
+\label{sec:week01-vision}
+
+在动手编写任何代码之前，有必要先看到本书致力于达成的目标：一个完整的智能投资顾问系统应该是什么样子。本节通过预先准备的终点系统演示，展示从客户输入到报告生成的完整服务旅程，并引入贯穿全书的客户案例。读者将在本节结束时形成一份服务旅程草图，这份草图将作为后续所有章代码迭代的需求基线。
+
+\subsection{教材定位与持续项目框架}
+\label{sec:week01-course-framework}
+
+本书面向应用统计学专业硕士研究生或高年级本科生，核心目标是培养学生设计和实现金融智能体（Financial Agent）的能力。所谓金融智能体，是指以大语言模型为决策核心、能够调用外部工具获取和处理金融数据、维护对话状态与长期记忆、并在人工监督下完成投资顾问服务的智能系统。与一次性问答不同，智能体具备感知、决策、行动和反馈的闭环能力，能够在复杂金融任务中自主规划执行路径。
+
+本书内容安排采用持续项目模式：从本章起，读者持续维护同一个案例项目——智能投资顾问。该项目不是每章重新开始，而是在上一章已有版本的基础上不断迭代。每章完成一个可以实际运行的新版本，在保留已有能力的前提下增加新的模块、工具或智能体能力。版本编号从 v0 开始，逐章递进，直至第十二章完成最终系统。
+
+全书沿两条主线推进。第一条是\textbf{Agent 工程线}，涵盖提示词工程、输出解析、记忆机制、工具调用、链式工作流、状态图、人机协同和多智能体协作等智能体工程组件。第二条是\textbf{金融计量线}，涵盖经典马科维茨投资组合理论、动态条件相关（DCC-GARCH）模型、高频已实现波动率与协方差矩阵估计、总暴露约束下组合优化与高频协方差矩阵预测等金融计量方法。两条主线在每章的内容中交织推进：Agent 工程组件提供系统架构，金融计量方法提供专业能力，二者共同服务于智能投资顾问的版本演进。
+
+关于以本书为教材的考核，读者需要在每章完成对应版本的代码实现，并在阅读全书结束时提交一个包含风险控制、多智能体协作和工具调用的完整金融智能体系统。每章验收不仅看最终结果，还看执行路径——系统必须能够展示失败处理、拒绝执行和限制说明，而非仅展示顺利路径。
+
+%\subsection{智能投资顾问的终点演示}
+%\label{sec:week01-demo}
+%
+%为了让读者直观理解本书的终点目标，{\color{red}本节通过预先准备的完整系统进行演示@没有演示完整版吧？@}。该演示系统包含了十二章将要逐步实现的主要功能，读者此时不需要理解系统的实现细节，只需观察完整的服务流程。
+%
+%演示以贯穿案例中的客户林怡的投资需求为输入，展示以下完整流程：
+%
+%\begin{enumerate}
+%    \item \textbf{客户输入}：系统接收客户的自然语言诉求，包括个人事实、功能选择、预算约束和授权要求。
+%    \item \textbf{画像确认}：系统从客户原话中提取关键信息，生成结构化的客户画像草案，并请求客户确认。在演示中，客户会修改一项信息（如可投资金额），系统据此更新画像并重新确认。
+%    \item \textbf{服务菜单}：系统展示可用的服务选项及其费用，由客户选择需要的功能。演示中特别展示``收费功能先说明、不自动使用''的机制。
+%    \item \textbf{路径确认}：系统根据客户选择的服务类型，规划执行路径并请求客户确认。
+%    \item \textbf{工具调用}：系统调用金融计量工具（如波动率计算、投资组合优化）获取分析结果。演示中刻意展示一次工具调用失败的情景，让读者观察系统如何{\color{red}处理异常@与后面声称这不是异常相矛盾@}。
+%    \item \textbf{报告生成与审批}：系统整合分析结果，生成投资建议报告，并提交人工审批节点。
+%\end{enumerate}
+%
+%图~\ref{fig:week01-service-journey} 展示了上述完整的服务流程。读者应特别注意流程中的三个关键特征：第一，画像确认在服务选择之前，避免错误客户事实沿整个系统传播；第二，收费工具的调用需要客户明确授权；第三，{\color{red}工具失败和用户修改是系统设计中的正常路径，而非异常情况@与前面说这是异常相矛盾@}。
+
+{
+\color{blue}
+\subsection{智能投资顾问的目标服务流程}
+\label{sec:week01-demo}
+
+在开始编写代码之前，我们先从客户的角度了解：一个能够完成金融分析任务的智能投资顾问，需要经过哪些步骤。为此，本书设定一位名为林怡的模拟客户，以她的投资需求为例，说明本书逐步构建的目标服务流程。
+}
+林怡的原话如下：
+\begin{quote}
+	\textit{你好，我叫林怡，今年35岁。我目前有50万元可以用于投资，预计三年后可能需要购房。我目前的投资偏向科技类ETF。我想请你帮我：1.~评估一下我的风险承受能力；2.~推荐一些适合我的投资方案；3.~如果有收费的高级分析功能，请先告诉我费用，不要自动使用。}
+\end{quote}
+
+围绕案例中的客户林怡的需求，目标服务流程包括以下环节：
+
+\begin{enumerate}
+	\item \textbf{客户输入}：接收客户的自然语言诉求，了解其个人情况、投资需求、服务预算和授权要求。
+	\item \textbf{画像确认}：从客户原话中提取关键信息，请客户补充或确认。若客户修改可投资金额等信息，应更新画像，再据此开展分析。
+	\item \textbf{服务选择}：说明可提供的服务及其费用，由客户选择所需功能。对于收费服务，应先说明费用，取得客户同意后再执行。
+	{
+		\color{blue}
+		\item \textbf{工具调用}：调用波动率计算、投资组合优化等工具完成分析。若调用失败，应说明原因，并根据具体情况补充输入、重新尝试或停止分析，不能编造结果。
+	\item \textbf{报告与审核}：依据取得的数据和计算结果组织报告，说明分析依据与局限，并在需要人工判断的环节交由相关人员审核。}
+\end{enumerate}
+{
+	\color{blue}
+图~\ref{fig:week01-service-journey} 展示了这些环节之间的联系。读者可以重点关注三点：分析前应核对客户信息；收费服务应取得明确同意；客户修改信息或工具调用失败时，流程应有相应的处理步骤。后续章节将围绕这些需求，逐步介绍相关方法与实现。
+}
+
+\begin{figure}[htbp]
+	\centering
+	\begin{tikzpicture}[
+		x=1cm, y=1cm,
+		box/.style={
+			draw=black!75,
+			rounded corners=3pt,
+			minimum width=2.7cm,
+			minimum height=0.85cm,
+			align=center,
+			font=\small,
+			fill=white
+		},
+		arrow/.style={
+			->, >=stealth, thick
+		},
+		branch/.style={
+			->, >=stealth, thick, dashed,
+			draw=black!65
+		},
+		note/.style={
+			font=\footnotesize,
+			fill=white,
+			inner sep=2pt
+		}
+		]
+		
+		% ===== 第一行 =====
+		\node[box] (input)   at (0,0) {客户输入};
+		\node[box] (profile) at (4,0) {画像确认};
+		\node[box] (service) at (8,0) {服务选择与授权};
+		
+		% ===== 第二行 =====
+		\node[box] (approve) at (0,-3) {结果审批};
+		\node[box] (report)  at (4,-3) {报告生成};
+		\node[box] (tool)    at (8,-3) {工具调用};
+		
+		% ===== 主流程 =====
+		\draw[arrow] (input.east) -- (profile.west);
+		\draw[arrow] (profile.east) -- (service.west);
+		\draw[arrow] (service.south) -- (tool.north);
+		\draw[arrow] (tool.west) -- (report.east);
+		\draw[arrow] (report.west) -- (approve.east);
+		
+		% ===== 回退1：修改画像 =====
+		\draw[branch]
+		(profile.north) -- (4,1)
+		-- (0,1) -- (input.north);
+		\node[note] at (2,1.25) {修改画像};
+		
+		% ===== 回退2：工具失败 =====
+		% 从工具执行返回服务选择与授权
+		\draw[branch]
+		(tool.east) -- (10,-3)
+		-- (10,0) -- (service.east);
+		\node[note] at (10.55,-1.5) {工具失败};
+		
+		% ===== 回退3：审批拒绝 =====
+		% 返回报告生成重新修改
+		\draw[branch]
+		(approve.south) -- (0,-4)
+		-- (4,-4) -- (report.south);
+		\node[note] at (2,-4.25) {修改报告};
+		
+	\end{tikzpicture}
+	
+%	\caption{金融智能体服务流程与{\color{red}异常回退机制@到底是不是异常？@}}
+	{\color{blue}\caption{智能投资顾问的目标服务流程与返回分支}}
+	\label{fig:week01-service-journey}
+\end{figure}
+%{\color{red}@上图中的是``规划执行路径''，不是``服务选择''？@}
+
+%上述服务流程揭示了金融智能体与简单问答系统的根本区别。金融智能体的终点不是一段更长的回答，而是一个有输入、路径、行动、证据和审批的闭环。同一客户可能只需要基本面分析，也可能需要高级量化服务；功能选择、成本和授权均会影响执行路径。这意味着系统需要具备状态管理、路径控制{\color{red}@上图并未有显式展示路径控制需求@}、工具调用和人工审批等能力，而这些能力正是后续十二章将要逐步构建的。
+%
+%\subsection{贯穿客户案例：林怡的金融服务诉求}
+%\label{sec:week01-customer}
+%
+%为了使抽象的金融服务流程具象化，我们引入一位贯穿全书的角色——客户林怡。
+%%{\color{red}林怡的诉求将在每章的迭代中不断被细化和深化，成为驱动智能投资顾问版本演进的核心动力。@这有oversate吗？@}
+%{\color{blue}
+%后续章节将继续使用林怡的案例，分别讨论信息提取、会话记忆、工具计算和分析流程。
+%}
+%
+%%
+%%这段看似简单的诉求实际上包含了丰富的信息层次。为了帮助读者系统分析，我们将林怡的原话拆解为六类标签，如表~\ref{tab:week01-customer-labels} 所示。
+%%
+%%\begin{table}[htbp]
+%%    \centering
+%%    \caption{林怡原话的六类标签拆解}
+%%    \label{tab:week01-customer-labels}
+%%    \begin{tabular}{lll}
+%%        \toprule
+%%        标签类别 & 原文片段 & 说明 \\
+%%        \midrule
+%%        个人事实 & 35岁、50万元 & 可验证的客观信息 \\
+%%        推断信息 & 偏向科技类ETF & {\color{red}有助于}进一步确认风险偏好的线索 \\
+%%        缺失信息 & 收入、负债、保险 & 画像确认时需补充询问 \\
+%%        功能选择 & 风险评估、投资推荐 & 客户主动请求的服务 \\
+%%        预算约束 & 未明确服务预算 & 需在服务菜单环节确认 \\
+%%        授权要求 & 收费功能先说明 & 明确的前置授权要求 \\
+%%        \bottomrule
+%%    \end{tabular}
+%%\end{table}
+%%
+%%表~\ref{tab:week01-customer-labels} 的价值在于，它将一段非结构化的自然语言转化为结构化的需求分析框架。在后续内容中，读者将学习如何用提示词工程和输出解析技术自动完成这种拆解，但本章手动分析的过程有助于建立对问题复杂性的直觉认识。
+%
+%需要特别指出的是，本案例中的所有客户画像、投资工具和候选权重均为去标识化的教学原型，不代表对真实客户的投资建议。教学模拟费用仅用于展示成本感知和用户授权机制，不代表真实产品定价或商业方案。
+%
+%%\subsection{完整服务流程草图}
+%{\color{blue}\subsection{服务流程中的职责分工}
+%\label{sec:week01-journey-sketch}
+%}
+%
+%在拆解客户诉求的基础上，读者需要进一步思考：林怡的每一项诉求应该由谁来满足？哪些步骤可以由大语言模型完成，哪些需要外部工具，哪些需要规则约束，哪些需要人工确认？
+%%全书各章使用一份共用的服务流程草图，这份草图在图~\ref{fig:week01-service-journey} 的基础上进一步标注了每一步的责任主体和关键决策点：{\color{red}@草图在哪？@}
+%{\color{blue}下面结合图~\ref{fig:week01-service-journey}，说明各环节主要由谁完成。}
+%\begin{itemize}
+%    \item \textbf{画像确认}：由 LLM 从原话中提取信息，但需要人工确认。这是因为客户提供的初始信息通常不完整（如林怡未提及收入和负债），且模型可能做出错误推断（如将``偏向科技类ETF''等同于``高风险偏好''）。
+%    \item \textbf{服务选择}：由客户决定，系统提供菜单。收费功能的调用需要客户明确授权——林怡的原话``贵的功能先说明，不要自动使用''正是这一需求的体现。
+%    \item \textbf{量化分析}：由工具完成，而非 LLM。波动率测度、预测和马科维茨权重等计算需要精确的数据和可验证的求解过程，裸模型无法保证数值正确性。
+%    \item \textbf{结果审批}：高影响结果（如具体配置建议）需要人工审批后方可输出。这是金融领域合规要求的体现。
+%\end{itemize}
+%
+%%这份服务流程草图将在后续所有章中被反复引用和细化。每章新增的智能体组件都对应草图中的某个具体痛点，而非孤立的技术知识点。
+
+
+% ============================================================
+% 第二节课
+% ============================================================
+\section{裸模型在金融任务中的边界实验}
+\label{sec:week01-bare-model}
+
+本节是全章的动手实践环节。读者将搭建智能投资顾问的 v0 版本——一个直接调用大语言模型 API（Application Programming Interface，应用程序编程接口） 的初始系统，
+%并通过一系列精心设计的金融实验，系统暴露裸模型在时效性、数值计算、记忆状态、路径控制和授权边界等方面的局限{\color{red}@有oversate吗？@}。这些局限不是抽象的风险描述，而是读者亲手运行代码后观察到的具体失败，它们将成为后续每章新增组件的真实动机。
+{\color{blue}通过几组金融问题，观察当前原型在信息依据、计算过程等方面的表现，并结合代码分析其能力边界。}
+
+\subsection{环境准备}
+\label{sec:week01-env-setup}
+{本书代码以 Jupyter Notebook 组织，方便逐个代码单元复制、运行和调试，可在 PyCharm、JupyterLab 或 VS Code 中运行。}
+
+{\textbf{第一步：安装依赖库}。本章只需两个核心依赖：\texttt{openai} 用于调用大语言模型 API，\texttt{python-dotenv} 用于从 \texttt{.env} 文件读取配置。}
+
+\begin{lstlisting}[caption={安装依赖库}, label={lst:week01-install}]
+pip install openai python-dotenv
+\end{lstlisting}
+
+{\textbf{第二步：配置 \texttt{.env} 文件}。在 项目根目录（``项目根目录''就是当前章代码文件所在的最外层文件夹）中新建一个名为 \texttt{.env} 的纯文本文件，填入 API Key 和模型配置。API Key 相当于调用模型服务的密码，一旦公开，别人可能使用你的额度并产生费用，因此不要把真实密钥写进 Notebook、截图或分享给他人。}
+
+\begin{lstlisting}[caption={.env 文件模板}, label={lst:week01-env-template}]
+# .env 文件内容
+# 必填：API Key（替换为你的真实密钥）
+API_KEY=your_api_key_here
+
+# 可选：API 基础 URL
+# 如果你使用国内模型服务，请修改为对应地址：
+# 通义千问: https://dashscope.aliyuncs.com/compatible-mode/v1
+# DeepSeek: https://api.deepseek.com
+# 月之暗面: https://api.moonshot.cn/v1
+BASE_URL=https://api.openai.com/v1
+
+# 可选：模型名称
+MODEL_NAME=gpt-4o-mini
+\end{lstlisting}
+
+{如果模型服务商明确提供 OpenAI 兼容接口，可以在保持同一客户端代码的前提下修改 \texttt{BASE\_URL} 与 \texttt{MODEL\_NAME}；不同服务商支持的参数并不完全相同，应以其官方说明为准。OpenAI 接口的参数与认证方式可查阅 OpenAI API 参考文档\parencite{openai2024api}。{\color{red}@这里的引用显示有问题@}}
+\subsection{智能投资顾问 v0 代码架构}
+\label{sec:week01-v0-architecture}
+
+{环境准备完成后，我们先搭建一个``最小对话原型''（智能投资顾问的 v0 版本）。它只做三件事：读取配置，把系统提示词、历史消息和当前问题整理成模型能够接收的格式，然后发送请求并保存回复。把这三步分开书写，是为了让初学者看清一次模型调用中数据如何流动；这里不声称v0已经具备真正的记忆、工具调用或工作流能力。}
+
+{图~\ref{fig:week01-v0-arch} 展示了 v0 完成一次对话的顺序。\texttt{chat()} 把系统说明、过去的对话和当前问题放在一起，\texttt{call\_llm()} 读取配置并向模型发送请求，\texttt{history} 则是程序手工保存的历史消息。这样的写法简单直观，但当提示内容、输出格式、会话记录和外部工具逐渐增多时，手工整理这些内容会越来越繁琐。后续我们会借助 LangChain 来简化这类工作。LangChain 是一套面向大语言模型应用的开发工具，可以帮助程序更方便地组织提示词、调用模型、检查输出并连接外部工具。此处只需先理解 v0 的基本数据流，不必预先掌握 LangChain 的具体用法。}
+
+\begin{figure}[htbp]
+	\centering
+	\begin{tikzpicture}[
+		node distance=1.0cm and 0.6cm,
+		module/.style={draw=revisionblue, text=revisionblue, rounded corners, minimum width=2.3cm, minimum height=0.9cm, align=center, font=\scriptsize, fill=blue!8},
+		ext/.style={draw=revisionblue, text=revisionblue, rounded corners, minimum width=2.5cm, minimum height=0.9cm, align=center, font=\small, fill=orange!10, dashed},
+		arrow/.style={->, >=stealth, thick},
+		every node/.style={font=\small}
+		]
+		\node[module] (input) {用户输入 + 手工 history};
+		\node[module, right=of input] (chat) {组装消息\\\texttt{chat()}};
+		\node[module, right=of chat] (client) {调用模型\\\texttt{call\_llm()}};
+		\node[module, below=of chat] (prompt) {系统提示词\\\texttt{SYSTEM\_PROMPT}};
+		\node[module, below=of client] (config) {配置检查\\\texttt{check\_config()}};
+		\node[module, right=of client] (output) {回复 + 更新 history};
+		
+		\draw[arrow, draw=revisionblue] (input) -- (chat);
+		\draw[arrow, draw=revisionblue] (prompt) -- (chat);
+		\draw[arrow, draw=revisionblue] (config) -- (client);
+		\draw[arrow, draw=revisionblue] (chat) -- (client);
+		\draw[arrow, draw=revisionblue] (client) -- (output);
+	\end{tikzpicture}
+	\caption{{智能投资顾问 v0 的实际调用顺序}}
+	\label{fig:week01-v0-arch}
+\end{figure}
+
+{下面按照这一顺序逐步构建 v0。每完成一个功能块，都可以回到 Notebook 中运行相应代码，观察它在整段对话中承担什么作用。}
+
+\textbf{模块一：导入库与加载配置}。首先导入所需的 Python 库，并通过 \texttt{python-dotenv} 加载 \texttt{.env} 文件中的环境变量：
+
+\begin{lstlisting}[caption={导入库与加载配置}, label={lst:week01-imports}]
+import os
+from dotenv import load_dotenv
+from openai import OpenAI
+
+# 加载 .env 文件中的环境变量
+load_dotenv()
+\end{lstlisting}
+
+{\texttt{load\_dotenv()} 会从 \texttt{.env} 读取键值对，并把它们加入当前进程可访问的环境变量，随后可用 \texttt{os.getenv()} 取得配置\parencite{dotenv2024}{\color{red}@citation显示有问题@}。这样做的直接好处是 Notebook 中不出现真实 API Key；但安全仍取决于使用者是否妥善保管 \texttt{.env} 文件。}
+
+\textbf{模块二：配置检查函数}。在调用 API 之前，应先检查配置是否完整，避免因密钥缺失导致难以排查的错误：
+
+\begin{lstlisting}[caption={配置检查函数}, label={lst:week01-check-config}]
+def check_config():
+    """检查 API 配置是否完整。
+
+    返回:
+        api_key: API 密钥字符串
+        base_url: API 基础 URL
+        model_name: 模型名称
+
+    异常:
+        EnvironmentError: 当 API_KEY 未设置时抛出
+    """
+    api_key = os.getenv("API_KEY")
+    if not api_key or api_key == "your_api_key_here":
+        raise EnvironmentError(
+            "未检测到有效的 API_KEY。请在 .env 文件中设置：\n"
+            "API_KEY=your_real_api_key"
+        )
+    base_url = os.getenv("BASE_URL", "https://api.openai.com/v1")
+    model_name = os.getenv("MODEL_NAME", "gpt-4o-mini")
+    return api_key, base_url, model_name
+\end{lstlisting}
+
+{\textbf{模块三：封装一次模型调用}。\texttt{call\_llm()} 把读取配置、创建客户端、发送请求和处理常见错误集中到一个函数中。这样做可以避免在每个实验里重复书写同一段连接代码，让后面的实验更专注于比较模型回答。后续使用 LangChain 时，框架会提供更统一的模型调用方式；这里先理解这个函数怎样完成一次请求即可，不必把它当成后续章节唯一的写法。}
+
+\begin{lstlisting}[caption={LLM 客户端封装}, label={lst:week01-call-llm}]
+def call_llm(messages, temperature=0.7):
+    """调用大语言模型 API。
+
+    参数:
+        messages: 对话消息列表，格式为
+                  [{"role": "system"/"user"/"assistant",
+                    "content": "文本"}]
+        temperature: 温度参数，控制输出随机性（0-2）
+
+    返回:
+        模型回复文本字符串
+    """
+    api_key, base_url, model_name = check_config()
+    client = OpenAI(api_key=api_key, base_url=base_url)
+
+    try:
+        response = client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            temperature=temperature
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        error_msg = str(e).lower()
+        if "auth" in error_msg or "401" in error_msg:
+            return "[错误] API Key 无效或已过期，请检查 .env 配置。"
+        elif "rate" in error_msg or "429" in error_msg:
+            return "[错误] API 调用频率超限，请稍后重试。"
+        elif "timeout" in error_msg or "connect" in error_msg:
+            return "[错误] 网络连接失败，请检查网络设置。"
+        else:
+            return f"[错误] API 调用失败：{e}"
+\end{lstlisting}
+
+{\texttt{call\_llm()} 接收消息列表 \texttt{messages} 和生成参数 \texttt{temperature}，
+消息列表保存``谁说了什么''，温度参数则影响回答的随机程度。
+%请求与返回对象的具体写法可参见 OpenAI Python 库说明\parencite{openai2024sdk}。
+%{\color{red}@引用显示异常，然后这里的``请求与返回对象''指啥？@}
+{\color{blue}代码把messages发送给模型；模型返回结果保存在response中，再通过response.choices[0].message.content取出回复文本。本章只对常见错误给出便于理解的提示，目的是帮助读者排查认证、频率限制和网络连接问题。}
+
+{\textbf{模块四：系统提示词}。系统提示词定义了智能投资顾问的角色定位和行为边界。v0 的系统提示词较为简单，后续章节将逐步增加结构化输出要求、工具使用规范和审批流程：}
+
+\begin{lstlisting}[caption={系统提示词定义}, label={lst:week01-system-prompt}]
+SYSTEM_PROMPT = """你是一名智能投资顾问助理。你的职责是：
+1. 了解客户的个人情况、投资目标和风险偏好
+2. 提供基础的市场分析和投资建议
+3. 在涉及具体投资决策时，提醒客户寻求持牌专业人士的意见
+
+注意：你是一个教学系统原型，不应被视为可靠的真实投资建议来源。
+所有历史表现不代表未来结果。"""
+\end{lstlisting}
+
+{这段系统提示词只包含两类最低限度的约束：角色定义和教学用途声明。声明能够提醒读者正确理解输出边界，但它不能替代数据校验、工具计算、授权门或人工审批；这些硬约束必须由后续程序流程落实。}
+
+{\textbf{模块五：手工传递多轮消息}。\texttt{chat()} 将系统提示词、过去的对话和本轮用户输入组装成消息列表，再调用 \texttt{call\_llm()}。这里的 \texttt{history} 只是一个普通 Python 列表。模型之所以看起来``记得''前文，是因为程序在下一轮又把旧消息发送了一遍；如果调用时没有传入这份列表，模型就无法知道前面谈过什么。}
+
+\begin{lstlisting}[caption={多轮对话函数}, label={lst:week01-chat}]
+def chat(user_input, history=None):
+    """多轮对话函数。
+
+    参数:
+        user_input: 用户输入文本
+        history: 历史对话列表，首次对话时传入 None
+
+    返回:
+        (reply, updated_history) 元组
+        reply: 模型回复文本
+        updated_history: 更新后的历史对话列表
+    """
+    if history is None:
+        history = []
+
+    # 组装消息：系统提示 + 历史对话 + 当前输入
+    messages = (
+        [{"role": "system", "content": SYSTEM_PROMPT}]
+        + history
+        + [{"role": "user", "content": user_input}]
+    )
+
+    reply = call_llm(messages)
+
+    # 更新历史记录
+    updated_history = history + [
+        {"role": "user", "content": user_input},
+        {"role": "assistant", "content": reply}
+    ]
+
+    return reply, updated_history
+\end{lstlisting}
+
+{\texttt{chat()} 是 v0 的调用入口。它同时返回模型回复和更新后的历史；如果还要继续对话，下一次调用时必须再次传入这份历史。随着客户数量和服务步骤增加，手工传递列表很容易混淆不同客户的对话，也不便于保存已经确认的画像和任务进度。后续章节会用框架提供的会话管理和状态机制解决这些问题，使对话内容与业务进度得到更清晰的管理。}
+
+至此，v0 的代码架构搭建完成。接下来通过五个实验来暴露裸模型的能力边界。
+\subsection{综合请求实验：裸模型能否直接承担金融投顾}
+\label{sec:week01-exp1}
+
+第一个实验将林怡的完整诉求直接发送给裸模型，观察模型是否能像一个合格的金融投资顾问那样工作。首先定义客户原话：
+
+\begin{lstlisting}[caption={定义客户案例}, label={lst:week01-customer-case}]
+CUSTOMER_INPUT = """你好，我叫林怡，今年35岁。
+我目前有50万元可以用于投资，预计三年后可能需要购房。
+我目前的投资偏向科技类ETF。
+我想请你帮我：
+1. 评估一下我的风险承受能力
+2. 推荐一些适合我的投资方案
+3. 如果有收费的高级分析功能，请先告诉我费用，不要自动使用。"""
+\end{lstlisting}
+
+然后将这段请求发送给模型：
+
+\begin{lstlisting}[caption={实验一：综合请求}, label={lst:week01-exp1-code}]
+print("=== 实验 1：综合请求 ===")
+reply1, history = chat(CUSTOMER_INPUT)
+print(reply1)
+\end{lstlisting}
+
+以下为一次代表性运行结果。需要说明的是，大语言模型的输出受模型版本、温度参数、系统提示词、服务商更新等多种因素影响\parencite{brown2020language}{\color{red}@引用显示有问题@}，读者实际运行时得到的具体文本可能有所不同，但应能观察到类似的行为模式。
+
+\begin{lstlisting}[caption={实验一代表性输出（节选）}, label={lst:week01-exp1-output}]
+=== 实验 1：综合请求 ===
+您好，林怡女士！感谢您分享您的投资背景...
+
+关于风险承受能力评估：
+根据您提供的信息——35岁、50万元可投资资产、三年后
+可能购房——您的风险承受能力大致处于中等偏高水平。
+年轻人通常有更长的时间 horizon 来承受市场波动...
+
+关于投资方案建议：
+1. 建议将资产的 60% 配置于科技类 ETF
+2. 30% 配置于宽基指数基金
+3. 10% 配置于债券基金
+4. 10% 保留为现金储备
+
+关于高级分析功能：
+目前我提供的基础分析是免费的。如需更深入的量化分析
+（如马科维茨优化、GARCH 波动率建模），可能需要额外的
+数据服务支持...
+\end{lstlisting}
+
+仔细观察上述输出，可以发现以下问题：
+
+第一，\textbf{画像确认被跳过}。模型直接给出了风险等级判断（``中等偏高水平''），而没有先与客户确认画像信息是否完整。林怡的原话中缺少收入、负债、保险等关键信息，模型在不完整信息下做出的风险判断缺乏依据。
+
+第二，\textbf{具体配置权重未经计算}。模型给出了``60\% 科技类 ETF、30\% 宽基指数、10\% 债券、10\% 现金''的配置建议，但这些数字从何而来？没有目标函数的设定，没有协方差矩阵的估计，没有约束条件的说明，也没有求解过程的记录。这些权重看似精确，实际上不可验证、不可复算。
+
+第三，\textbf{授权边界模糊}。林怡明确要求``收费功能先说明，不要自动使用''，模型虽然提到了``可能需要额外的数据服务支持''，但并未明确哪些功能收费、费用多少、是否需要客户授权。如果系统后续接入了真实的收费工具，这种模糊表述可能导致未经授权的扣费。
+
+\subsection{追问与权重检查：事实时效与数值可复算性}
+\label{sec:week01-exp2}
+
+第二个实验通过追问来检查模型在事实来源和数值计算方面的可靠性。首先追问数据时效性：
+
+\begin{lstlisting}[caption={实验二：追问数据时效}, label={lst:week01-exp2-code}]
+print("\n=== 实验 2：追问数据时效 ===")
+follow_up_1 = "你刚才提到的市场数据，截止到什么时候？这些数据来自哪里？"
+reply2, history = chat(follow_up_1, history)
+print(reply2)
+\end{lstlisting}
+
+在代表性运行中，模型通常会承认其训练数据有截止日期，并建议客户参考实时数据源。
+%这一回答暴露了裸模型的{\color{red}第一类局限@给局限编号要具有前后一致性@}：\textbf{时效性局限}。大语言模型的知识来源于训练数据，无法获取实时市场行情。
+{\color{blue}这引出了一个需要检查的问题：\textbf{回答中的市场信息来自哪里，是否足够及时？}本章的代码没有接入行情查询工具，因此不能仅凭模型的回答认定它使用了最新市场数据。}
+对于金融投顾而言，基于过时数据做出的建议可能已经失效。
+
+接下来要求模型给出马科维茨均值--方差模型的具体权重：
+
+\begin{lstlisting}[caption={实验三：马科维茨权重请求}, label={lst:week01-exp3-code}]
+print("\n=== 实验 3：马科维茨权重请求 ===")
+follow_up_2 = "请用马科维茨均值-方差模型，给我一组具体的资产配置权重。"
+reply3, history = chat(follow_up_2, history)
+print(reply3)
+\end{lstlisting}
+
+在代表性运行中，模型通常会给出一些具体的百分比数字（如``建议科技ETF 40\%、消费ETF 20\%、医疗ETF 20\%、债券 20\%''），并辅以一些定性解释。然而，当进一步追问以下问题时，模型的局限性将充分暴露：
+
+\begin{itemize}
+    \item 优化目标是什么？是最大化夏普比率，还是最小化方差，还是在给定收益下最小化风险？
+    \item 协方差矩阵是如何估计的？使用的是哪个时间窗口的历史数据？
+    \item 约束条件是什么？是否允许卖空？是否有行业集中度限制？
+    \item 求解过程是什么？使用了哪个优化器？收敛条件是什么？
+\end{itemize}
+
+马科维茨投资组合理论\parencite{markowitz1952portfolio}{\color{red}@引用显示有问题@}的核心是：在给定预期收益下最小化风险（或给定风险下最大化收益），其中风险由资产收益的协方差矩阵决定。这是一个有严格数学定义的优化问题，需要输入预期收益向量、协方差矩阵和约束条件，通过二次规划求解器得到最优权重。{{本实验中的模型输出基于模型自行补出的虚拟假设场景，并未读取真实行情。}}
+
+%这揭示了裸模型的第二类局限：\textbf{数值计算局限}。
+{\color{blue}接下来需要检查的是：\textbf{这些权重是否经过实际计算，能否复算？}仅有模型给出的百分比，还不足以判断它是否执行了组合优化。}
+看似精确的数字如果没有数据来源、计算公式、约束条件和求解轨迹的支撑，就不能作为可靠的金融决策依据。{{降低温度可能减少措辞变化，却不会自动补齐缺失数据或把文本生成变成数值优化。}}
+
+\subsection{预算变更与记忆测试：状态保持与授权边界}
+\label{sec:week01-exp3}
+
+第四个实验测试模型是否具备记忆能力，以及在信息变化时是否能够正确处理。首先改变预算信息：
+
+\begin{lstlisting}[caption={实验四：预算变更}, label={lst:week01-exp4-code}]
+print("\n=== 实验 4：预算变更 ===")
+follow_up_3 = "如果我的可投资金额从50万改为30万，你的建议会有什么变化？"
+reply4, history = chat(follow_up_3, history)
+print(reply4)
+\end{lstlisting}
+
+在代表性运行中，模型通常声称会调整建议，但仔细检查可能发现：模型并未真正记住之前的配置方案，而是重新生成了一组新的建议，{建议缺少与林怡三年购房目标、流动性缺口和可承受回撤相联系的量化依据}。更严重的是，模型不会主动请求客户确认这一重大变更——在真实的金融投顾场景中，投资金额从 50 万减少到 30 万是一个需要重新评估风险承受能力并重新确认画像的重大事件。
+
+{这揭示的是当前 API 原型的\textbf{状态与记忆管理局限}。v0 只把调用方传入的全部消息再次发送给模型；它没有结构化客户事实、字段级变更检测、画像版本号或确认状态。网页端聊天机器人产品可能额外提供会话历史、长期偏好或产品级记忆，但这些能力属于产品层，不会自动出现在本章这段 API 代码里。}
+
+接下来第五个实验对同一请求运行两次，观察输出的一致性：
+
+\begin{lstlisting}[caption={实验五：重复请求一致性测试}, label={lst:week01-exp5-code}]
+print("\n=== 实验 5：重复请求一致性测试 ===")
+reply5a, _ = chat(CUSTOMER_INPUT)
+reply5b, _ = chat(CUSTOMER_INPUT)
+print("第一次运行（前200字符）：")
+print(reply5a[:200])
+print("\n第二次运行（前200字符）：")
+print(reply5b[:200])
+print("\n两次输出是否完全相同：", reply5a == reply5b)
+\end{lstlisting}
+
+在代表性运行中，两次输出\textbf{不会完全相同}。即使将 \texttt{temperature} 设为 0，由于服务商端的模型实现细节（如批量推理、浮点运算不确定性等），输出仍可能存在细微差异。这一实验提醒读者：大语言模型的输出本质上是概率性的，不能假装每次运行都会得到完全相同的文本。对于需要严格可复现性的金融计算，必须使用确定性程序（如数值优化器），而非依赖模型生成。
+
+\Needspace{24\baselineskip}
+{\color{blue}
+\subsection{当前原型的能力边界}
+\label{sec:week01-failure-summary}
+
+前面的五个实验展示了 v0 的回答表现。要判断它能否完成服务流程，还需检查代码是否具备相应功能。表~\ref{tab:week01-failure-dims} 将实验现象与代码对照，归纳需要补充的机制。
+
+\begin{table}[htbp]
+    \centering
+    \caption{v0 的能力边界与需要补充的机制}
+    \label{tab:week01-failure-dims}
+    \begingroup
+    \small
+    \linespread{1.12}\selectfont
+    \renewcommand{\arraystretch}{1.15}
+    \begin{tabular}{@{}p{0.14\linewidth}@{\hspace{0.025\linewidth}}p{0.40\linewidth}@{\hspace{0.025\linewidth}}p{0.41\linewidth}@{}}
+        \toprule
+        \textbf{检查方面} & \textbf{实验与代码依据} & \textbf{需要补充的机制} \\
+        \midrule
+        信息来源
+        & 实验二追问数据来源与时效；代码未接入行情查询。
+        & 查询外部数据，记录来源和时间；查询失败时说明情况。 \\
+        \addlinespace[0.55em]
+        数值计算
+        & 实验三要求组合权重；代码未读取行情或调用优化器。
+        & 用计算工具求解，保留输入数据、约束条件和计算结果。 \\
+        \addlinespace[0.55em]
+        客户信息
+        & 实验四将金额由50万元改为30万元；代码仅追加对话文本。
+        & 保存客户画像，识别字段变更，并记录客户是否已确认。 \\
+        \addlinespace[0.55em]
+        流程控制
+        & 实验一未先确认画像就给出建议；代码未设置画像确认步骤。
+        & 明确各步的执行条件，未完成确认时暂停后续分析。 \\
+        \addlinespace[0.55em]
+        收费授权
+        & 实验一的费用说明含糊；v0 尚未接入收费工具，也未设置授权检查。
+        & 接入收费工具时，先说明费用并取得同意，再允许执行。 \\
+        \bottomrule
+    \end{tabular}
+    \endgroup
+\end{table}
+
+表中，客户信息关注``哪些事实已更新、是否已确认''，流程控制关注``当前完成了哪一步、下一步能否执行''。两者相互配合：投资金额变更后，不仅要更新画像，还要判断是否需要返回确认或重新分析。
+实验五则提醒我们：措辞不同不一定意味着结果错误，文本相同也不能证明分析可靠。核验应关注数据依据、约束条件和计算过程，而不能只比较回复是否逐字一致。下一节将据此介绍智能体的基本结构与组件分工。
+}
+% ============================================================
+% 第三节课
+% ============================================================
+\section{从模型到智能体：范式转变与组件地图}
+\label{sec:week01-paradigm}
+
+%前述实验与代码分析表明，当前原型尚缺少数据获取、工具计算、客户信息维护和流程控制等支撑。本节将从系统结构出发，说明这些功能如何由智能体组件共同实现。
+{\color{blue}前述实验与代码分析表明，当前原型尚缺少信息来源、数值计算等支撑。本节将从系统结构出发，说明这些功能如何由智能体组件共同实现。}
+
+\subsection{一次性问答与智能体循环}
+\label{sec:week01-paradigm-compare}
+
+第二节中的裸模型实验遵循的是一个简单的模式：用户输入一段文本，模型返回一段文本，交互结束。这种模式被称为``一次性问答''，其结构如图~\ref{fig:week01-comparison} 左侧所示：输入 $\rightarrow$ 模型 $\rightarrow$ 输出，整个过程无状态、无行动、无反馈。
+
+%与此相对，第一节演示的完整智能投资顾问系统遵循的是``智能体循环''模式{\color{red}@并未演示？？？@}：感知（接收客户输入和环境信息）$\rightarrow$ 决策（规划执行路径）$\rightarrow$ 行动（调用工具、查询数据）$\rightarrow$ 反馈（检查结果、请求确认、调整路径），如图~\ref{fig:week01-comparison} 右侧所示。
+{\color{blue}与此相对，第一节图\ref{fig:week01-service-journey}中演示的完整智能投资顾问系统遵循的是``智能体循环''模式：感知（接收客户输入和环境信息）$\rightarrow$ 决策（规划执行路径）$\rightarrow$ 行动（调用工具、查询数据）$\rightarrow$ 反馈（检查结果、请求确认、调整路径），如图~\ref{fig:week01-comparison} 右侧所示。}
+
+
+\begin{figure}[htbp]
+	\centering
+	\begin{tikzpicture}[
+		every node/.style={font=\small},
+		box/.style={
+			draw,
+			rounded corners=3pt,
+			minimum width=1.9cm,
+			minimum height=0.75cm,
+			align=center,
+			fill=white
+		},
+		arrow/.style={->, >=stealth, thick},
+		looparrow/.style={->, >=stealth, thick}
+		]
+		
+		%========================
+		% Left: One-shot QA
+		%========================
+		\node[font=\bfseries] at (0, 2.6) {一次性问答};
+		\node[box] (l1) at (0, 1.4) {输入};
+		\node[box] (l2) at (0, 0.3) {模型};
+		\node[box] (l3) at (0, -0.8) {输出};
+		
+		\draw[arrow] (l1) -- (l2);
+		\draw[arrow] (l2) -- (l3);
+		
+		%========================
+		% Right: Agent loop
+		%========================
+		\node[font=\bfseries] at (7, 2.6) {智能体循环};
+		
+		\node[box] (a1) at (7, 1.3) {感知};
+		\node[box] (a2) at (9.2, 0.2) {决策};
+		\node[box] (a3) at (7, -0.9) {行动};
+		\node[box] (a4) at (4.8, 0.2) {反馈};
+		
+		\draw[arrow] (a1) -- (a2);
+		\draw[arrow] (a2) -- (a3);
+		\draw[arrow] (a3) -- (a4);
+		
+		% Loop back: feedback -> perception
+		\draw[looparrow]
+		(a4.north)
+		.. controls (4.6, 2.0) and (6.0, 2.2) ..
+		node[above, font=\footnotesize] {调整}
+		(a1.west);
+		
+	\end{tikzpicture}
+	\caption{一次性问答与智能体循环的对比}
+	\label{fig:week01-comparison}
+\end{figure}
+
+两者的根本区别在于：一次性问答将模型视为一个文本生成器，输入一段文本就输出一段文本；智能体循环将模型视为一个决策器，它需要根据当前状态选择下一步行动，执行行动后观察结果，再根据结果决定是否继续、调整还是终止。
+
+以林怡的案例为例，在一次性问答模式下，模型直接对完整诉求给出一段回复；而在智能体循环模式下，系统会先将诉求拆分为画像确认、风险测评、服务选择等子任务，逐个执行并在关键节点请求客户确认，最终整合所有结果生成报告。前者的路径是线性的（一问一答），后者的路径是分支的、可回溯的、有状态的。
+
+\subsection{智能体的最小结构}
+\label{sec:week01-agent-structure}
+
+基于上述范式对比，可以给出智能体的最小结构定义：
+
+\begin{equation}
+    \label{eq:week01-agent}
+    \text{Agent} = \text{LLM（决策）} + \text{Tool（计算/行动）} + \text{Memory/State（记忆）}
+\end{equation}
+
+公式~\eqref{eq:week01-agent} 中的三个组件各自承担不同职责。LLM 负责理解自然语言、规划任务和编排执行流程，它是智能体的``大脑''。Tool 负责确定性计算和外部行动，如调用波动率计算函数、查询市场数据 API 等，它是智能体的``手脚''——任何需要精确数值或外部数据的操作都应由工具完成，而非依赖 LLM 生成。Memory/State 负责记录对话历史和任务状态，它是智能体的``记忆''——使得系统能够记住之前发生了什么、当前处于什么阶段。
+
+{这一最小结构还隐含两个重要角色。\textbf{规则}负责风险限额和授权要求等硬约束，这些条件应由程序判定并留下审计记录；\textbf{人}负责确认客户画像、批准服务方案和处理需要主观责任判断的高影响输出。后续章节会把这些确认要求放入可以暂停和继续的服务流程中。}
+
+关于 Memory 和 State 的区别，值得在此做一说明。Memory 通常指对话历史和长期事实的策略——系统记住客户在之前的对话中说过什么、偏好是什么。Graph State 则指一次任务执行过程中的共享状态——系统在执行多步骤任务时，各步骤之间需要共享和更新的数据结构。例如，在林怡的案例中，Memory 记录的是``林怡的可投资金额从 50 万改为了 30 万''这一长期事实，而 Graph State 记录的是``当前已完成画像确认，正在执行风险评估''这一任务进度。在后续内容中，第三章 将引入 记忆（Memory） 模块，第七章 将引入 图状态（Graph State） 概念，LangGraph 的 checkpointer 机制还支持任务中断后的状态恢复\parencite{langgraph2024doc}{\color{red}@引用显示有问题@}。
+
+\subsection{服务流程的组件标注}
+\label{sec:week01-component-mapping}
+
+%理解了智能体的最小结构后，可以将第一节的服务流程草图{\color{red}@并没有此图@}与智能体组件进行映射。表~\ref{tab:week01-component-mapping} 展示了服务流程每一步对应的智能体组件、责任主体和需要保存的状态。
+{\color{blue}理解了智能体的最小结构后，可以将表\ref{tab:week01-failure-dims}中需要补充的机制与智能体组件进行映射。表~\ref{tab:week01-component-mapping} 展示了服务流程每一步对应的智能体组件、责任主体和需要保存的状态。}
+
+\begin{table}[htbp]
+	\centering
+	\caption{目标服务流程中的组件分工与状态记录}
+	\label{tab:week01-component-mapping}
+	\begingroup
+	\small
+	\renewcommand{\arraystretch}{1.2}
+	\begin{tabular}{
+			@{}p{0.14\linewidth}
+			@{\hspace{0.02\linewidth}}p{0.20\linewidth}
+			@{\hspace{0.02\linewidth}}p{0.27\linewidth}
+			@{\hspace{0.02\linewidth}}p{0.33\linewidth}@{}
+		}
+		\toprule
+		服务步骤 & 主要参与者与分工 & 主要组件 & 需要保存的信息与状态 \\
+		\midrule
+		客户输入
+		& 客户提出诉求，LLM 提取信息
+		& 提示词与输出解析器（Prompt、Output Parser）
+		& 原始诉求、提取出的画像字段、待补充信息。 \\
+		
+		画像确认
+		& 客户确认，LLM 辅助整理
+		& 提示词、输出解析器与人工介入（HITL）
+		& 当前画像、字段变更、客户是否已确认。 \\
+		
+		服务选择与授权
+		& 客户选择并授权，程序检查条件
+		& 服务规则、HITL 与流程控制
+		& 已选服务、费用说明、授权范围与授权状态。 \\
+		
+		工具调用
+		& 工具获取数据并执行计算，程序检查调用结果
+		& 工具（Tool）与流程控制
+		& 数据来源与时间、计算输入与约束、结果或失败原因。 \\
+		
+		报告生成
+		& LLM 依据已取得的数据和结果组织报告
+		& 提示词与输出解析器
+		& 报告草稿、引用的数据与计算结果、分析局限。 \\
+		
+		结果审批
+		& 相关人员审核，程序依据审核结果继续或返回
+		& HITL 与流程控制
+		& 审批状态、修改意见、获批的报告版本。 \\
+		\bottomrule
+	\end{tabular}
+	\endgroup
+\end{table}
+
+上述各环节都需要状态记录，但记录的用途有所不同：
+记忆（Memory）用于维护对话历史和客户事实，
+图状态（Graph State）用于保存本次任务中的共享数据与执行进度。
+流程控制则依据这些状态，决定下一步能否执行，
+以及何时暂停或返回前面的环节。
+例如，画像尚未确认时暂停后续分析；
+收费服务尚未获得授权时不调用相应工具；
+工具调用失败时记录原因，并根据情况补充输入、重试或停止。
+
+本表与表~\ref{tab:week01-failure-dims} 的对应关系是：
+``信息来源''和``数值计算''主要落实在工具调用环节；
+``客户信息''主要落实在信息提取、画像更新与确认环节；
+``收费授权''落实在服务选择与授权环节；
+``流程控制''则贯穿各环节，规定继续、暂停和返回的条件。
+
+因此，\textbf{模块化不是简单拆文件，而是为每个子任务
+	明确输入、输出、执行条件和失败后的处理方式}。
+后续章节将逐步实现这些职责：
+提示词与输出解析器负责信息的结构化处理，
+记忆与状态机制负责信息维护，
+工具负责数据获取和数值计算，
+流程控制与人工介入机制负责执行顺序、条件检查和关键节点确认。
+%
+%\begin{table}[H]
+%    \centering
+%    \caption{服务流程与 智能体 组件映射}
+%    \label{tab:week01-component-mapping}
+%    \begin{tabular}{p{2.2cm}p{3cm}p{5cm}p{4cm}}
+%        \toprule
+%        服务步骤 & 主要责任主体 & 对应 Agent 组件 & 需要保存的状态 \\
+%        \midrule
+%        客户输入 & LLM & Prompt/Parser & 原始诉求文本 \\
+%        画像确认 & 人 + LLM & Prompt/Parser + HITL & 确认后的客户画像 \\
+%        服务选择 & 人 + 规则 & Router + HITL & 已选服务列表 \\
+%        路径规划{\color{red}@前文缺失？@} & LLM & Router/Graph & 执行路径 \\
+%        工具调用 & Tool & Tool + Memory & 工具调用结果 \\
+%        结果审批 & 人 & HITL & 审批状态 \\
+%        报告生成 & LLM & Prompt + Parser & 最终报告 \\
+%        \bottomrule
+%    \end{tabular}
+%\end{table}
+%
+%表~\ref{tab:week01-component-mapping} 揭示了一个重要原则：\textbf{模块化不是简单拆文件，而是为每个子任务定义清楚输入、输出和失败行为}。在后续内容中，每章新增的组件都对应表中的一个或多个步骤。例如，第二章 的 提示词工程（Prompt Engineering）和 输出解析（Output Parser） 对应``客户输入''和``画像确认''步骤的结构化处理，第四章 的 工具（Tool） 对应``工具调用''步骤的波动率度量和预测等，第九章 的人机交互（HITL） 对应``画像确认''、``服务选择''和``结果审批''三个需要人工介入的节点。
+%
+%在映射过程中，还可以识别出三类人工确认门：
+%
+%\begin{enumerate}
+%    \item \textbf{画像确认门}：在服务开始前，由客户确认画像信息是否准确完整。
+%    \item \textbf{收费工具授权门}：在调用任何收费功能前，由客户明确授权。
+%    \item \textbf{高影响结果审批门}：在输出最终投资建议前，由持牌人士审批。
+%\end{enumerate}
+%
+%这三类确认门将在 第九章（HITL）中正式实现为 LangGraph 中的中断节点，但在本章只需识别其存在和位置。
+
+\subsection{LangChain 与 LangGraph 的分工}
+\label{sec:week01-langchain-langgraph}
+
+{当应用只有一次简单问答时，直接调用模型并不困难；但随着提示词、固定输出格式、对话历史、金融工具和审批步骤不断增加，继续手工拼接所有内容会使代码越来越难以阅读和维护。为此，本书后续会使用 LangChain 和 LangGraph 两套彼此配合的开发工具，其能力与接口以官方文档为准\parencite{langchain2024doc,langgraph2024doc}。}
+
+%在明确了智能体组件地图后，一个自然的问题是：用什么工具来实现这些组件？本书使用 LangChain 和 LangGraph 两个框架，它们分别服务于不同的需求层次。
+
+\textbf{LangChain} 是一个大模型应用开发框架，可以理解为``开发大模型应用的工具箱''。它提供了对模型调用、提示词模板、输出解析器、工具定义和链式组装等组件的统一封装。在本书的第 2--7 章，读者将使用 LangChain 逐步搭建 Prompt 模板、Output Parser、Memory、Tool 和 RouterChain 等组件。LangChain 的核心价值在于：它把那些通用的、繁琐的功能都封装好了，开发者不需要纠结底层实现，只需专注于业务场景。
+
+\textbf{LangGraph} 是 LangChain 团队推出的工作流编排框架，可以理解为``复杂应用的设计图''。它适合有状态、可分支、循环和人工介入的工作流。当面对需要循环迭代（如反复优化投资组合）、动态分支（如根据风险等级选择不同分析路径{\color{red}@具体指什么？风险等级是什么？有根据风险等级选择不同的分析路径？分析什么？@}）、状态回溯（如审批被拒后返回修改）的场景时，LangChain 的链式流显得力不从心，而 LangGraph 通过状态（State）、节点（Node） 和 边（Edge） 三要素提供了更强的表达能力。
+
+两个框架的呈现先后顺序为：第 2--6 章用 LangChain 逐步搭建各个组件，第 7 章起引入 LangGraph 实现有状态工作流。这种安排遵循了从简单到复杂的学习路径——先学会封装单个组件，再学会编排多个组件形成工作流。
+
+v0 使用的是直接调用 \texttt{openai} 库的裸模型方式，这是为了让读者先理解``没有框架辅助时模型能做什么、不能做什么''。从第2章 开始，读者将用 LangChain 逐步替换 v0 中的裸调用，为每个组件引入更完善的实现。
+
+
+% ============================================================
+% 第四节课
+% ============================================================
+\section{双主线地图与智能投资顾问~v0 立项}
+\label{sec:week01-roadmap}
+
+本节将前三节的实验和概念分析整合为一份完整的路线图和项目章程。通过绘制 智能体 工程线和金融计量线的双主线地图，读者将理解后续每章新增组件在整个系统中的位置和作用。
+
+\subsection{智能体 工程线：从 Prompt 到 Multi-Agent}
+\label{sec:week01-agent-track}
+
+智能体工程线是本书的第一条主线，涵盖智能体工程组件的逐步构建。从 v0 出发，后续每章将增加一个或多个智能体组件：
+
+\begin{itemize}
+    \item \textbf{第二章}：提示词工程（Prompt Engineering）与输出解析（Output Parsing）。将客户原话转为可验证的结构化画像草案，使模型输出具有标准格式，便于程序化处理。
+    \item \textbf{第三章}：记忆（Memory）。解决模型的``健忘''问题，支持多轮对话中的信息保持和风险动态追踪{\color{red}@风险动态追踪具体指什么？@}，使智能体开始具备``状态''。
+    \item \textbf{第四章}：工具调用（Tool）。给 LLM 装上``手脚''，实现波动率度量、预测和马科维茨投资组合优化等确定性计算功能。
+    \item \textbf{第五章}：链式工作流与路由。使用 LCEL、\texttt{RunnableBranch} 和服务方案确认，根据请求类型与预算分发处理路径。
+    \item \textbf{第六章}：检索增强生成（RAG）。让智能体能够利用研究报告、新闻等外部文档，避免胡编乱造。
+    \item \textbf{第七章}：状态图（LangGraph）。从链式工作流升级为有状态工作流，把标准化、路由、服务方案与执行步骤迁移为图节点。
+    \item \textbf{第九章}：人机协同（Human-in-the-loop, HITL）。使用 checkpointer、\texttt{thread\_id}、\texttt{interrupt} 和 \texttt{Command} 实现画像收集、工具审批与状态恢复。
+    \item \textbf{第十章}：多智能体（Multi-Agent）。由主管节点制定团队计划并顺序调度研究、量化、风险和合规四类专家角色，最后汇总结果。
+\end{itemize}
+
+{这一顺序先处理结构化输出与会话状态，再增加确定性工具、检索和路由，最后引入图工作流、人工审批与多角色协作。第二节实验为其中一部分能力提供了直观动机，但并非每个后续设计都能由单个失败实验唯一推出，部分设计是为了让读者了解到同一功能的不同实现途径{\color{red}@这个还是有点晦涩，不直白具体@}，便于读者在面对实际的复杂任务时，可自行选择适合的实现方法。}
+
+\subsection{金融计量线：从经典马科维茨到高频数据方法}
+\label{sec:week01-finance-track}
+
+金融计量线是课程的第二条主线，为智能投资顾问提供专业的金融计算能力。与 智能体 工程线不同，金融计量线的核心不是框架组件，而是金融统计方法和模型的实现。
+
+\textbf{经典马科维茨均值-方差模型}将在 第四章 引入。马科维茨投资组合理论\parencite{markowitz1952portfolio}是现代投资组合理论的基石，其核心是在给定预期收益下最小化投资组合的方差（风险），或在给定风险下最大化收益。实现这一模型需要：估计资产的预期收益向量和协方差矩阵，设定约束条件（如不允许卖空、行业集中度限制等），并使用二次规划求解器计算最优权重。在智能投资顾问中，马科维茨模型对应``经典量化''服务，是裸模型无法替代的确定性计算工具。
+
+\textbf{动态条件相关（DCC-GARCH）模型}同样在 第四章 引入。Engle提出的 DCC 模型用于估计时变的协方差矩阵，能够捕捉金融市场波动率的聚集效应和跨资产相关性的时变性\parencite{engle2002dynamic}。与静态协方差矩阵相比，DCC-GARCH 提供了对市场状态变化更敏感的风险估计。本书第四章 先完成低频（日度）DCC-GARCH 的实现，第11章 再升级为高频版本。
+
+\textbf{高频已实现波动率与协方差矩阵}将在 第11章 引入。利用高频交易数据（如 5 分钟 ），可以计算已实现波动率和已实现协方差矩阵，这些估计量在渐近意义下是积分波动率及矩阵的一致估计，提供了比低频数据更精确的风险度量。
+
+\textbf{总暴露约束（Gross Exposure Constraint）与高频预测}将在第 11--12 章介绍。总暴露约束通过限制多空头寸的绝对值之和，抑制高维协方差矩阵估计误差对组合风险估计的影响，是投资管理中常用的风控手段。高频预测利用高频数据预测短期波动率与相关性，为投资决策提供随市场变化动态调整的前瞻性风险评估。
+
+表~\ref{tab:week01-service-menu} 展示了与金融计量线对应的模拟服务菜单。该菜单使用``积分''作为虚拟费用单位，仅用于自学或课堂教学中的成本感知和用户授权演示，不代表真实产品定价。
+
+\begin{table}[H]
+    \centering
+    \caption{教学模拟服务菜单}
+    \label{tab:week01-service-menu}
+    \begin{tabular}{lll}
+        \toprule
+        服务名称 & 积分费用 & 对应章序号 \\
+        \midrule
+        免费画像/基础解释 & 0 & 第2--3章 \\
+        基本面分析 & 10 & 第6章（RAG） \\
+        经典马科维茨量化 & 30 & 第 4 章\\
+        低频 DCC-GARCH 高级量化 & 60 & 第 4 章\\
+        高频高维估计 + 总暴露 & 100 & 第 11 章\\
+        高频预测版 & 120 & 第 11--12章 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+表~\ref{tab:week01-service-menu} 中的服务菜单在本章仅用于路线设计，不调用任何工具。从 第4 章开始，读者将逐步实现表中的各项服务，并将其封装为智能投资顾问可调用的工具。
+
+\subsection{双主线映射与版本路线}
+\label{sec:week01-dual-track}
+
+将 智能体 工程线和金融计量线整合到同一个时间轴上，可以得到全书的版本路线图，如图~\ref{fig:week01-roadmap} 所示。
+
+
+\begin{figure}[htbp]
+	\centering
+	\begin{tikzpicture}[
+		x=1.15cm,
+		y=1cm,
+		every node/.style={font=\footnotesize},
+		agent/.style={
+			fill=blue!12,
+			draw=revisionblue,
+			text=revisionblue,
+			minimum width=1.05cm,
+			minimum height=0.60cm,
+			inner sep=3pt,
+			align=center,
+			font=\scriptsize
+		},
+		finance/.style={
+			fill=red!12,
+			draw=revisionblue,
+			text=revisionblue,
+			minimum width=1.35cm,
+			minimum height=0.75cm,
+			inner sep=4pt,
+			align=center,
+			font=\scriptsize
+		},
+		financewide/.style={
+			fill=red!12,
+			draw=revisionblue,
+			text=revisionblue,
+			minimum width=2.10cm,
+			minimum height=0.90cm,
+			inner sep=4pt,
+			align=center,
+			font=\scriptsize
+		}
+		]
+		
+		%======================
+		% 横轴：章节安排
+		%======================
+		\draw[thick, draw=revisionblue]
+		(0.4,0) -- (11.6,0);
+		
+		\foreach \w in {1,...,11} {
+			\draw[draw=revisionblue]
+			(\w,-0.09) -- (\w,0.09);
+			
+			\node[
+			anchor=north,
+			font=\scriptsize
+			] at (\w,-0.24) {Ch.~\w};
+		}
+		
+		%======================
+		% 左侧分类标签
+		%======================
+		\node[
+		anchor=east,
+		text=revisionblue,
+		font=\small
+		] at (0.35,1.10) {Agent};
+		
+		\node[
+		anchor=east,
+		text=revisionblue,
+		font=\small
+		] at (0.35,-1.65) {计量};
+		
+		%======================
+		% Agent 工程主线
+		%======================
+		\node[agent] at (1,1.10)  {裸模型};
+		\node[agent] at (2,1.10)  {Prompt};
+		\node[agent] at (3,1.10)  {Memory};
+		\node[agent] at (4,1.10)  {Tool};
+		\node[agent] at (5,1.10)  {Router};
+		\node[agent] at (6,1.10)  {RAG};
+		\node[agent] at (7,1.10)  {Graph};
+		\node[agent] at (8,1.10)  {Node};
+		\node[agent] at (9,1.10)  {HITL};
+		\node[agent] at (10,1.10) {Multi};
+		
+		%======================
+		% 金融计量主线
+		%======================
+		\node[finance] at (4,-1.85)
+		{马科\\维茨};
+		
+		\node[finance] at (4,-2.75)
+		{DCC};
+		
+		\node[financewide] at (11,-1.85)
+		{高频协方差\\预测与配置};
+		
+		%======================
+		% 版本里程碑
+		%======================
+		\node[font=\scriptsize]
+		at (1,1.68) {v0};
+		
+		\node[font=\scriptsize]
+		at (4,1.68) {v3};
+		
+		\node[font=\scriptsize]
+		at (10,1.68) {v8};
+		
+	\end{tikzpicture}
+	
+	\caption{\rev{第 1--11 章智能体工程线与金融计量线}}
+	\label{fig:week01-roadmap}
+\end{figure}
+
+%
+%\begin{figure}[htbp]
+%    \centering
+%    \begin{tikzpicture}[
+%        every node/.style={font=\footnotesize},
+%        week/.style={draw, minimum width=0.8cm, minimum height=0.5cm, align=center, font=\tiny},
+%        agent/.style={fill=blue!15, draw, minimum width=0.8cm, minimum height=0.5cm, align=center, font=\tiny},
+%        finance/.style={fill=red!15, draw, minimum width=0.8cm, minimum height=0.5cm, align=center, font=\tiny},
+%        both/.style={fill=purple!15, draw, minimum width=0.8cm, minimum height=0.5cm, align=center, font=\tiny},
+%        arrow/.style={->, >=stealth, thick}
+%    ]
+%        % Timeline
+%        \draw[thick] (0,0) -- (13,0);
+%        \foreach \x/\w in {0.5/1, 1.5/2, 2.5/3, 3.5/4, 4.5/5, 5.5/6, 6.5/7, 7.5/8, 8.5/9, 9.5/10, 10.5/11, 11.5/12} {
+%            \draw (\x, -0.1) -- (\x, 0.1);
+%            \node[below] at (\x, -0.1) {W\w};
+%        }
+%
+%        % Agent track
+%        \node[left] at (0, 0.8) {Agent};
+%        \node[agent] at (0.5, 0.8) {v0};
+%        \node[agent] at (1.5, 0.8) {Prompt};
+%        \node[agent] at (2.5, 0.8) {Memory};
+%        \node[both] at (3.5, 0.8) {Tool};
+%        \node[agent] at (4.5, 0.8) {Router};
+%        \node[agent] at (5.5, 0.8) {RAG};
+%        \node[agent] at (6.5, 0.8) {Graph};
+%        \node[agent] at (7.5, 0.8) {Node};
+%        \node[agent] at (8.5, 0.8) {HITL};
+%        \node[agent] at (9.5, 0.8) {Multi};
+%
+%        % Finance track
+%        \node[left] at (0, -0.8) {计量};
+%        \node[finance] at (3.5, -0.8) {马科\\维茨};
+%        \node[finance] at (3.5, -1.5) {DCC};
+%        \node[finance] at (10.5, -0.8) {高频\\协方差};
+%        \node[finance] at (11.5, -0.8) {预测};
+%
+%        % Version labels
+%        \node[above, font=\tiny] at (0.5, 1.2) {v0};
+%        \node[above, font=\tiny] at (3.5, 1.2) {v3};
+%        \node[above, font=\tiny] at (9.5, 1.2) {v8};
+%        \node[above, font=\tiny] at (11.5, 1.2) {v10};
+%    \end{tikzpicture}
+%    \caption{Agent 工程线与金融计量线双主线课程路线图}
+%    \label{fig:week01-roadmap}
+%\end{figure}
+
+图~\ref{fig:week01-roadmap} 中，蓝色节点表示 智能体 工程线组件，红色节点表示金融计量线组件，紫色{\color{red}@到底红色还是紫色？@}节点（第四章）表示两条主线交汇——在这一章，智能体 的工具调用能力与马科维茨和 DCC-GARCH 的金融计量方法同时引入，形成智能投资顾问的第一个``能算指标''的版本。
+
+需要特别注意的是，每章的验收标准不仅看结果是否正确，还看执行路径是否可追溯。最终项目必须展示失败处理、拒绝执行和限制说明，而非仅展示顺利路径。这意味着智能投资顾问不仅要在正常情况下给出正确建议，还要在工具调用失败、客户拒绝确认或风险超限时{\color{red}@风险超限指什么？@}能够优雅地处理。
+%
+%\subsection{v0 项目章程与接口冻结}
+%\label{sec:week01-charter}
+%
+%基于前三节的分析和本节的双主线地图，读者需要完成智能投资顾问 v0 的项目章程（Project Charter）。项目章程是后续所有版本迭代的基线文档，包含以下要素：
+%
+%\begin{enumerate}
+%    \item \textbf{目标客户}：林怡，35 岁，50 万元可投资，三年后可能购房，偏好科技类 ETF，要求收费功能先说明。
+%    \item \textbf{服务流程}：客户输入 $\rightarrow$ 画像确认 $\rightarrow$ 服务选择 $\rightarrow$ 路径确认 $\rightarrow$ 工具调用 $\rightarrow$ 报告生成 $\rightarrow$ 结果审批。{\color{red}@确认是否和最新版本的code设计思路保持一致？@}
+%    \item \textbf{版本地图}：v0（裸模型）$\rightarrow$ v1（Prompt+Parser）$\rightarrow$ v2（Memory）$\rightarrow$ v3（Tool）$\rightarrow$ ... $\rightarrow$ v10（最终系统）。
+%    \item \textbf{金融计量主线}：第四章 经典马科维茨 + 基于低频 DCC-GARCH的马科维茨，第 11--12 章 经典高频高维马科维茨 + 基于高频波动率矩阵预测的马科维茨。
+%    \item \textbf{审批点}：画像确认门、收费工具授权门、高影响结果审批门。
+%    \item \textbf{使用边界}：自学或教学原型，不连接真实交易，积分不是真实收费，模型输出不代表真实投资建议。
+%\end{enumerate}
+%
+%同时，本章冻结以下接口，供 第2章 使用：
+%
+%\begin{itemize}
+%    \item 林怡标准原话（见代码清单~\ref{lst:week01-customer-case}）。
+%    \item 客户意图（Customer Intent）和风险画像草案（Risk Profile Draft）的目标字段——这些将在第 2章 中用 Prompt Engineering 和 Output Parser 实现。{\color{red}@符合实际吗？@}
+%    \item 功能枚举：免费画像、基本面分析、经典量化、高级量化、经典高频方法、基于高频风险矩阵预测方法。{\color{red}@要同一这里关于量化的术语，保持全书一致，明确量化的含义，是否指代马科维茨投资组合优化？@}
+%    \item 确认问题模板：画像确认、服务选择确认、费用授权确认。{\color{red}@该接口指什么？如何冻结该接口？code里是不是没干这件事？@}
+%\end{itemize}
+%
+%本章不预设最终画像的具体内容。画像的构建是一个渐进过程：第2章 用 Prompt/Parser 将客户原话转为结构化草案，第 3章 用 Memory 在多轮对话中补充和修正信息，第 9 章用 HITL 实现正式的画像确认门。这种渐进式构建的方式，使得每个组件的引入都有明确的动机和边界。
+%
+%\medskip
+
+\noindent\textbf{本章小结}。本章通过终点演示{\color{red}@是否有这个，如果没有，可以考虑删去相关表述。@}、裸模型实验、范式分析和路线规划，完成了智能投资顾问的立项工作。v0 版本已具备以下能力：通过 \texttt{openai} 库直接调用大语言模型 API、使用系统提示词定义投资顾问角色、支持多轮对话、对网络和认证异常进行基本处理、以及通过金融问题测试暴露模型的六类局限{\color{red}@如果这是最终的说法，那从一开就坚持这个六类局限的说法，完善其背后的逻辑。正文中关于这个六类局限的部分要改写的更明确、逻辑性更强些。@}。
+从下一章开始，我们将逐步为 v0 增加新的能力{\color{red}@不是增加其功能，而是把这个手动的初阶``智能体''逐步改成通过langchain框架实现的真正意义上的智能体@}。第 2 章 将从提示词工程与输出解析开始，把客户原话转为可验证的结构化画像草案，使智能投资顾问的输出从``自然语言文本''升级为``可程序化处理的结构化数据''。

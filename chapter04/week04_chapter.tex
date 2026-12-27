@@ -1,0 +1,474 @@
+% !TeX root = standalone.tex
+\chapter{Tools：工具调用与金融计算}
+\label{chap:week04}
+智能投资顾问已经能够接续多轮对话，理解林怡对投资本金和持有期的修改，并保存不同客户的交流记录。然而，记住客户说了什么，并不意味着能够完成她提出的计算。面对``怎样分配资金''这样的问题，系统还需要取得数据、执行计算，并说明结果的依据。
+
+假设林怡接着问：``如果要比较几种配置，权重和风险应该怎样计算？''模型可以解释分散投资的含义，但一段流畅的回答无法说明其中的数字是如何得到的。要使计算有据可查，就需要把\textbf{理解请求、执行计算和解释结果}连接起来：模型根据请求选择工具，程序完成计算，再由模型结合返回结果作出解释。
+
+本章围绕这一过程展开：先认识工具的名称、参数与调用方式，再通过 BaoStock 获取真实日线，将经典组合优化封装为工具，随后从样本协方差的局限出发，实现 DCC-GARCH 条件协方差预测，最后将这些工具用于连续对话。
+
+\section{从语言回答到工具调用}
+\label{sec:week04-tools}
+语言模型擅长理解和表达，数值计算则需要明确的输入、规则和执行过程。工具把两者连接起来，使模型能够在需要时调用程序，而不必自行生成计算结果。本节从一个加权收益函数入手，逐步说明工具如何定义、如何执行，以及模型在其中承担什么职责。
+
+\subsection{工具的名称、描述与参数}
+工具是具有明确输入和输出的可调用程序，可以用于计算、检索或执行外部操作。例如，行情工具根据股票代码和日期查询数据，优化工具根据收益数据和约束求解权重。不同工具的结果具有不同性质：在数据、参数和软件环境固定时，数值计算应能在一定容差内复算；行情查询的结果则可能随着数据更新而变化。
+
+在 LangChain 中，\texttt{@tool} 装饰器可以把普通函数包装成工具对象：函数名成为工具名称，文档字符串说明用途，类型标注则用于生成参数结构\parencite{langchain2026tools}。模型据此了解工具能做什么、需要什么输入；程序据此检查参数是否齐全、类型是否正确。至于权重是否加总为1等业务条件，仍需在函数中检查。
+
+运行下面的示例需要 LangChain、BaoStock 及常用的科学计算库。安装命令可直接在 Notebook 单元中执行；若在终端执行，去掉开头的百分号即可。安装或升级完成后，应重启内核，再按顺序运行代码。
+
+\begin{lstlisting}[caption={安装本章依赖},label={lst:week04-0}]
+%pip install "langchain>=1,<2" langgraph langchain-openai python-dotenv numpy pandas scipy baostock arch
+\end{lstlisting}
+
+下面定义一个组合收益计算工具。它接收权重和同一期的资产收益率，在检查输入后返回加权收益。
+
+\begin{lstlisting}[caption={从普通函数创建计算工具},label={lst:week04-1}]
+import math
+from langchain_core.tools import tool
+
+@tool
+def portfolio_return(weights: list[float], returns: list[float]) -> dict:
+    """按给定权重和同一期收益率计算组合收益；不预测收益。
+    收益率用小数，例如0.02表示2%；权重非负且加总为1。
+    """
+    if not weights or len(weights) != len(returns):
+        return {"success": False, "error": "权重与收益必须等长且非空"}
+    if not all(math.isfinite(x) for x in weights + returns):
+        return {"success": False, "error": "输入必须为有限数值"}
+    if min(weights) < 0 or not math.isclose(sum(weights), 1, abs_tol=1e-8):
+        return {"success": False, "error": "权重必须非负且加总为1"}
+    return {"success": True,
+            "portfolio_return": sum(w*r for w, r in zip(weights, returns))}
+
+print(portfolio_return.name)
+print(portfolio_return.description)
+print(portfolio_return.args)
+\end{lstlisting}
+
+函数返回的 \texttt{success} 表示计算所需的条件是否满足。权重与收益率等长、数值有限且权重合计为1时，才会返回组合收益率；否则返回错误原因。工具描述还说明了收益率的单位及其用途，使模型能够区分``计算给定收益''与``预测未来收益''。
+
+\subsection{先直接调用，再交给模型}
+定义好工具后，可以先用已知输入直接调用，检查计算是否符合预期。例如，两个资产的权重分别为60\%和40\%，同一期收益率分别为2\%和负1\%，则组合收益率为 $0.6\times0.02+0.4\times(-0.01)=0.008$，即0.8\%。
+
+\begin{lstlisting}[caption={直接调用与错误输入},label={lst:week04-2}]
+result = portfolio_return.invoke({
+    "weights": [0.6, 0.4], "returns": [0.02, -0.01]
+})
+print(result)
+assert result["success"]
+assert math.isclose(result["portfolio_return"], 0.008)
+print(portfolio_return.invoke({
+    "weights": [0.6, 0.6], "returns": [0.02, -0.01]
+}))
+\end{lstlisting}
+
+\texttt{.invoke()} 接收参数字典并执行工具。第一个调用返回0.008，第二个调用则因权重合计为1.2而返回错误。如果遗漏必需参数，或参数无法转换为要求的类型，错误会出现在参数校验阶段。因此，排查调用问题时，可以先检查参数结构，再检查具体数值是否满足业务条件。
+
+\subsection{一次调用中谁做了什么}
+直接调用时，工具和参数由程序明确指定；在对话中，它们通常由模型根据客户请求选择。图\ref{fig:week04-loop}展示了这一过程：模型先提出含工具名称、参数和调用标识的请求，程序执行工具并返回工具消息，模型再依据结果组织回答。\textbf{调用请求与执行结果是两个不同的环节}，只有取得工具返回值，才能判断计算是否完成。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.45cm,
+box/.style={draw,rounded corners,text width=2.65cm,minimum height=1cm,align=center,font=\small},
+arr/.style={->,thick,>=Stealth}]
+\node[box] (u) {客户请求};
+\node[box,right=of u] (m) {模型提出\\工具名称与参数};
+\node[box,right=of m] (t) {程序执行\\返回工具消息};
+\node[box,right=of t] (a) {模型依据结果\\解释与追问};
+\draw[arr] (u)--(m);\draw[arr] (m)--(t);\draw[arr] (t)--(a);
+\end{tikzpicture}
+\caption{工具调用中的职责分工}
+\label{fig:week04-loop}
+\end{figure}
+
+这些步骤由 \texttt{create\_agent} 管理。将工具放入列表传给它，模型就可以根据各工具的描述选择合适的能力；当模型提出调用时，框架负责执行并送回结果。这样，编写程序时便可以把注意力放在工具本身的输入、计算和输出上。
+
+\section{从真实日线到经典组合优化工具}
+\label{sec:week04-markowitz}
+加权收益函数说明了工具的基本用法，但组合权重本身仍是外部给定的。若要回答``怎样分配资金''，就需要进一步明确优化目标。本节以经典最小方差问题为例，从真实行情出发计算收益率和协方差，再求解满足约束的权重。
+
+\subsection{先明确优化目标与数据口径}
+设 $n$ 个资产的收益协方差矩阵为 $\Sigma$，权重为 $w$。我们求解不允许卖空、权重加总为1且单资产权重不超过 $c$ 的最小方差组合\parencite{markowitz1952portfolio}：
+\begin{equation}
+\min_w\; w^\top\Sigma w,\qquad
+\mathbf{1}^\top w=1,\quad 0\leq w_i\leq c.
+\label{eq:week04-minvar}
+\end{equation}
+这个问题是经典均值--方差框架的一个特例：在给定约束下寻找方差最小的组合，不另外设定目标收益率。约束之间也必须相容，至少满足 $nc\geq1$ 才可能将全部资金配置出去。例如，三个资产若各自最多占30\%，权重合计便无法达到1。在这种仅包含比例约束的设定下，投资本金影响各资产的配置金额，不影响最优权重。
+
+协方差的估计需要同一时期、同一频率的资产收益数据。这里使用 BaoStock 提供的沪深A股日线\parencite{baostock2026api}，以每个交易日的前复权收盘价计算收益率。查询参数 \texttt{frequency="d"} 指定日频，\texttt{adjustflag="2"} 指定前复权。复权处理用于减少分红、拆股等除权除息事件造成的机械价格跳变，避免将其直接当作市场收益变化。
+
+\subsection{把获取真实行情也做成工具}
+获取行情时，需要向数据服务提交股票代码和起止日期，并检查查询是否成功。下面使用贵州茅台、平安银行和招商银行的数据说明这一过程，三个股票仅构成计算示例，并非推荐名单。查询使用明确的标准代码，例如 \texttt{sh.600519}，避免名称歧义或根据行业偏好推断标的。
+
+\begin{lstlisting}[caption={读取行情查询结果},label={lst:week04-3}]
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+from pathlib import Path
+import json
+import baostock as bs
+\end{lstlisting}
+
+\begin{lstlisting}[caption={将查询结果转换为数据表},label={lst:week04-result-frame}]
+def result_frame(result):
+    rows = []
+    while result.next():
+        rows.append(result.get_row_data())
+    if result.error_code != "0":
+        raise RuntimeError("BaoStock查询失败：" + result.error_msg)
+    return pd.DataFrame(rows, columns=result.fields)
+\end{lstlisting}
+
+\texttt{result\_frame} 将查询结果逐行转换为数据表，并在读取结束后检查服务返回的状态。利用这个辅助函数，就可以将登录、查询和保存行情的过程封装为工具。
+
+\begin{lstlisting}[caption={获取并保存前复权日线},label={lst:week04-daily-fetch}]
+@tool
+def fetch_daily_data(stocks: list[str], start_date: str, end_date: str,
+                     output_csv: str = "data/ashare_daily.csv") -> dict:
+    """获取沪深A股前复权日线。代码如sh.600519，日期含两端。
+    结束日期须早于今天；返回CSV路径供组合优化工具使用。
+    """
+    start, end = pd.Timestamp(start_date), pd.Timestamp(end_date)
+    if not stocks or len(set(stocks)) != len(stocks):
+        raise ValueError("股票列表不能为空或重复")
+    if start > end or end.date() >= pd.Timestamp.now(tz="Asia/Shanghai").date():
+        raise ValueError("请使用有序日期，结束日须早于今天")
+    login = bs.login()
+    if login.error_code != "0":
+        raise RuntimeError(login.error_msg)
+    try:
+        calendar = result_frame(bs.query_trade_dates(
+            start_date=start_date, end_date=end_date))
+        expected = calendar.loc[calendar.is_trading_day == "1", "calendar_date"].tolist()
+        frames = [result_frame(bs.query_history_k_data_plus(
+            stock, "date,code,close,tradestatus", start_date=start_date,
+            end_date=end_date, frequency="d", adjustflag="2")) for stock in stocks]
+        path = Path(output_csv)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.concat(frames).to_csv(path, index=False, encoding="utf-8-sig")
+        meta = {"source": "BaoStock", "frequency": "d", "adjustment": "qfq",
+                "stocks": stocks, "start_date": start_date, "end_date": end_date,
+                "expected_trading_dates": expected,
+                "retrieved_at": pd.Timestamp.now(tz="Asia/Shanghai").isoformat()}
+        path.with_suffix(".metadata.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"csv_path": str(path), "source": "BaoStock"}
+    finally:
+        bs.logout()
+\end{lstlisting}
+
+工具将行情保存为 CSV，同时生成同名的元数据文件，记录股票代码、请求区间、交易日历、复权方式与获取时间。后续计算根据这些信息核对数据口径，模型则只需取得文件路径和查询摘要。\texttt{finally} 中的退出登录操作会在查询结束后执行，查询或写文件失败时也不例外；若登录或查询失败，程序会报告错误，便于查明原因后重新处理。
+
+\subsection{从日收盘价得到同口径收益率}
+取得收盘价后，还需要确认不同股票的日期能够对齐。对相邻交易日的前复权收盘价 $P_{i,t-1}$ 和 $P_{i,t}$，简单收益率为 $r_{i,t}=P_{i,t}/P_{i,t-1}-1$。如果中间缺少交易日，直接对剩余价格求变化率，便可能把跨多日收益误当作单日收益。因此，下面先检查交易日覆盖、停牌状态和价格完整性，发现问题时停止计算，请求调整区间或资产池。
+\begin{lstlisting}[caption={在线获取历史日线并计算日收益},label={lst:week04-daily-load}]
+def load_daily_returns(csv_path):
+    path = Path(csv_path)
+    meta = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+    if meta.get("source") != "BaoStock" or meta.get("adjustment") != "qfq":
+        raise ValueError("需要BaoStock前复权日线及其数据说明")
+    if meta.get("frequency") != "d":
+        raise ValueError("本章只接受日频数据")
+    data = pd.read_csv(path, dtype={"code": str, "tradestatus": str})
+    if data.duplicated(["date", "code"]).any() or (data.tradestatus != "1").any():
+        raise ValueError("存在重复记录或停牌，请调整区间或资产池")
+    prices = data.pivot(index="date", columns="code", values="close").sort_index()
+    expected = meta["expected_trading_dates"]
+    stocks = meta.get("stocks") or [x["code"] for x in meta["coverage"]]
+    if set(prices.columns) != set(stocks) or set(prices.index) != set(expected):
+        raise ValueError("行情覆盖与数据说明不一致，不能跨缺失日计算日收益")
+    values = prices.to_numpy(dtype=float)
+    if len(prices) < 61 or not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("需要至少61个共同交易日的完整正价格")
+    returns = prices.pct_change(fill_method=None).iloc[1:]
+    return returns, meta
+
+quote = fetch_daily_data.invoke({
+    "stocks": ["sh.600519", "sz.000001", "sh.600036"],
+    "start_date": "2023-09-01", "end_date": "2025-08-29"
+})
+returns_df, data_metadata = load_daily_returns(quote["csv_path"])
+print(returns_df.shape)
+print(returns_df.cov())
+\end{lstlisting}
+
+示例在运行时向 BaoStock 查询指定区间的历史日线。下载成功后，程序会在当前章节的 data 目录保存 CSV 和元数据。保留同一份 CSV 及其元数据有助于复算，因为数据服务后续的复权调整可能改变历史价格。重新下载会覆盖同名文件，需要保留原数据时可指定其他路径。代码要求至少61个共同交易日的完整价格，这只是计算的最低样本要求，并不意味着估计结果已经足够稳定。
+
+
+\subsection{求解后检查约束，而非只看权重}
+收益率的样本协方差确定后，就可以求解式\eqref{eq:week04-minvar}。下面使用已经计算好的协方差矩阵，通过 SciPy 的 SLSQP 方法求解\parencite{scipy2026slsqp}。函数先检查权重上限是否可行，再确认求解是否收敛；权重和目标值则在直接调用时核对。
+
+\begin{lstlisting}[caption={求解最小方差权重},label={lst:week04-4}]
+def minimum_variance(covariance, max_weight=0.6):
+    cov = np.asarray(covariance, dtype=float)
+    n = len(cov)
+    if n < 2 or not 1/n <= max_weight <= 1:
+        raise ValueError("至少需要2个资产，且1/n <= 权重上限 <= 1")
+    result = minimize(
+        lambda w: 1e4 * (w @ cov @ w), np.full(n, 1/n),
+        method="SLSQP", bounds=[(0, max_weight)] * n,
+        constraints={"type": "eq", "fun": lambda w: w.sum()-1},
+        options={"ftol": 1e-12, "maxiter": 300}
+    )
+    if not result.success:
+        raise RuntimeError("优化未收敛：" + result.message)
+    return result.x, str(result.message)
+\end{lstlisting}
+
+日收益的方差通常较小，将目标函数乘以 $10^4$ 可以调整数值尺度，同时保持最优解不变。等权组合被用作初始值，前面的上限检查保证它满足约束。若协方差矩阵仅为半正定，最优权重可能不唯一，此时应比较目标值和约束是否满足，而不必要求不同环境返回逐位相同的数值。
+
+\subsection{工具只暴露必要参数}
+行情读取和数值求解已经分别完成，接下来把它们组合为一个工具。\texttt{classic\_markowitz} 接收行情文件路径与单资产权重上限，从文件中取得资产池和样本区间，再计算协方差并求解权重。返回结果同时列出数据来源、约束、样本波动率和求解状态，便于检查每个数值的含义。
+
+\begin{lstlisting}[caption={经典最小方差工具},label={lst:week04-5}]
+@tool
+def classic_markowitz(csv_path: str = "data/ashare_daily.csv",
+                      max_weight: float = 0.6) -> dict:
+    """用真实前复权日收益的样本协方差计算最小方差组合。
+    max_weight为单股票权重上限；输出年化样本波动率，不下单。
+    """
+    data, _ = load_daily_returns(csv_path)
+    cov = data.cov().to_numpy()
+    w, status = minimum_variance(cov, max_weight)
+    return {"method": "经典最小方差", "assets": data.columns.tolist(),
+            "weights": w.tolist(), "as_of": str(data.index[-1]),
+            "annualized_sample_volatility": float(np.sqrt(252*(w @ cov @ w))),
+            "solver_status": status}
+\end{lstlisting}
+
+返回值中的年化样本波动率按 $\sqrt{252\,w^\top\hat\Sigma w}$ 计算，其中 $\hat\Sigma$ 是日收益的样本协方差。用252个交易日进行换算，依赖日收益方差可以相应累加的假设；如果收益存在明显的序列相关，就需要重新考虑这一换算。该指标描述样本中的波动程度，既不等于未来损失，也不是最大回撤上限。
+
+\subsection{用等权基准核对结果}
+在把优化工具交给模型之前，可以用等权组合检查求解是否合理。由于三个资产的等权组合满足60\%的权重上限，它本身就是一个可行解。在相同协方差和约束下，最小方差解的目标值不应明显高于它。这个对照检验的是样本内优化结果，不能据此推断样本外收益更高。
+
+\begin{lstlisting}[caption={与等权组合比较},label={lst:week04-6}]
+request = {"csv_path": "data/ashare_daily.csv", "max_weight": 0.6}
+result = classic_markowitz.invoke(request)
+print(result)
+w = np.array(result["weights"])
+cov = returns_df.loc[:, result["assets"]].cov().to_numpy()
+equal = np.full(len(w), 1/len(w))
+assert abs(w.sum()-1) < 1e-7
+assert w.min() >= -1e-7 and w.max() <= 0.6+1e-7
+assert w @ cov @ w <= equal @ cov @ equal + 1e-9
+\end{lstlisting}
+
+将权重上限改为0.4，可以观察约束收紧后结果如何变化；改为0.3，函数会因约束不可行而报错。若只选择两个股票，上限至少应为0.5。比较权重和协方差时应保持资产顺序一致，并使用未经四舍五入的数值进行检查，展示时再转换为百分比。
+
+\section{DCC-GARCH：当协方差随时间变化}
+\label{sec:week04-dcc}
+经典最小方差工具使用整段历史收益的样本协方差。林怡可能进一步问：``如果最近波动变大，股票之间也更同步，这张矩阵还能反映当前风险吗？''样本协方差概括的是一段时期的平均关系，而当前风险可能已经发生变化。DCC-GARCH 为此提供了另一种思路：分别描述个体波动和资产联动，再将它们组成条件协方差矩阵。
+
+\subsection{波动与相关性是两种变化}
+样本协方差总结所选历史窗口中的平均联动，并不追踪每一期的条件风险。DCC-GARCH 将条件协方差写成个体波动与相关矩阵的组合\parencite{engle2002dynamic,englesheppard2001dcc}。设收益向量满足 $r_t=\mu_t+\varepsilon_t$，在时点 $t$ 已知的信息下预测下一期：
+\begin{equation}
+H_{t+1\mid t}=D_{t+1\mid t}R_{t+1\mid t}D_{t+1\mid t},\qquad
+D_{t+1\mid t}=\operatorname{diag}(\sqrt{h_{1,t+1\mid t}},\ldots,\sqrt{h_{n,t+1\mid t}}).
+\label{eq:week04-dcc-decomposition}
+\end{equation}
+其中，$h_i$ 描述第 $i$ 个资产的条件方差，$R$ 描述资产之间的条件相关性。即使相关性不变，个体波动增大也会使组合风险上升；即使个体波动相近，相关性上升也可能削弱分散效果。因此，理解风险变化需要同时考察这两个方面。
+
+\subsection{两步估计的基本思路}
+首先对各资产建立边际 GARCH(1,1) 模型。令第 $i$ 个资产的残差为 $\varepsilon_{i,t}$，则一步方差预测可写为
+\begin{equation}
+h_{i,t+1\mid t}=\omega_i+\alpha_i\varepsilon_{i,t}^{2}+\beta_i h_{i,t\mid t-1}.
+\label{eq:week04-garch}
+\end{equation}
+常用约束为 $\omega_i>0$、$\alpha_i,\beta_i\geq0$；在相应标准条件下，$\alpha_i+\beta_i<1$ 保证有限的无条件二阶矩。$\alpha_i$ 描述近期冲击对方差的影响，$\beta_i$ 则体现过去波动的持续性。这些参数需要根据收益数据估计。
+
+再用标准化残差 $z_{i,t}=\varepsilon_{i,t}/\sqrt{h_{i,t\mid t-1}}$ 建立 DCC 递推。以标准化残差的无条件二阶矩估计 $\bar Q$ 作为目标矩阵，常见的标量形式为
+\begin{align}
+Q_{t+1\mid t}&=(1-a-b)\bar Q+a z_tz_t^\top+bQ_{t\mid t-1},\\
+R_{t+1\mid t}&=\operatorname{diag}(Q_{t+1\mid t})^{-1/2}
+Q_{t+1\mid t}\operatorname{diag}(Q_{t+1\mid t})^{-1/2}.
+\label{eq:week04-dcc-recursion}
+\end{align}
+这里，$\operatorname{diag}(Q)$ 表示由对角元构成的对角矩阵。参数 $a$ 控制最新标准化冲击的影响，$b$ 控制此前相关结构的持续性，常见约束为 $a,b\geq0$ 且 $a+b<1$。将 $Q$ 标准化后得到对角元为1的相关矩阵，再与边际波动结合，即可构造条件协方差。滚动相关是直接对近期窗口计算相关系数，\textbf{不等于实现了 DCC 的参数估计和递推}；两种方法的含义需要区分。
+
+\subsection{协方差估计与组合权重}
+对于最小方差问题，DCC-GARCH 改变的是协方差矩阵的估计方式，而不是权重约束或求解目标。将样本协方差替换为按相同资产顺序排列的 $H_{t+1\mid t}$，就可以考察当前条件风险下的最优权重。表\ref{tab:week04-covariance}列出了两种矩阵的主要区别。
+
+\begin{table}[H]
+\centering\small
+\caption{相同优化器下两种协方差输入的区别}
+\label{tab:week04-covariance}
+\begin{tabular}{@{}p{2.6cm}p{5.3cm}p{5.3cm}@{}}
+\toprule
+比较项 & 样本协方差 & DCC-GARCH 条件协方差\\
+\midrule
+风险描述 & 给定历史窗口的平均关系 & 给定当前信息的下一期条件关系\\
+计算过程 & 对齐收益后计算样本矩 & 边际 GARCH、标准化残差、DCC 估计与预测\\
+需要核对 & 日期、频率、缺失值、资产顺序 & 另需收敛状态、参数约束、预测起点与期限\\
+主要局限 & 对窗口选择和异常值敏感 & 有模型设定风险与额外估计误差\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+还需要注意预测期限。日频模型的一步预测针对下一个交易日，不能直接解释为林怡18个月持有期内的总风险。较长周期的风险分析还需要明确收益如何累积、是否再平衡以及怎样进行多步预测。评价 DCC-GARCH 时，也应在相同资产池、预测期限和样本外区间上比较，不能仅凭模型更复杂就认定其结果更好。
+
+
+\subsection{估计条件协方差并封装工具}
+计算分为两个步骤。首先使用 \texttt{arch} 库拟合各股票的常数均值 GARCH(1,1) 模型，取得标准化残差和下一交易日的方差预测\parencite{arch2026models}。收益率乘100后以百分数拟合，有助于数值求解；预测方差需除以 $100^2$，恢复为小数收益的方差。
+\Needspace{18\baselineskip}
+\begin{lstlisting}[caption={估计边际GARCH并预测方差},label={lst:week04-garch}]
+from arch import arch_model
+
+def fit_marginal_garch(data):
+    residuals, variances = [], []
+    for stock in data.columns:
+        fit = arch_model(100*data[stock], mean="Constant",
+                         vol="GARCH", p=1, q=1, rescale=False).fit(disp="off")
+        if fit.convergence_flag != 0:
+            raise RuntimeError("GARCH未收敛：" + stock)
+        residuals.append(np.asarray(fit.std_resid))
+        variances.append(fit.forecast(horizon=1, reindex=False).variance.iloc[-1, 0])
+    return np.column_stack(residuals), np.array(variances)/10000
+\end{lstlisting}
+
+第二步估计 DCC 参数 $a,b$。\texttt{dcc\_filter} 从 $Q_1=\bar Q$ 开始，每期先用当期条件相关矩阵计算高斯相关部分的负对数似然，再用当期标准化残差更新下一期的 $Q$。遍历完样本后，返回的矩阵恰好是 $Q_{T+1\mid T}$。优化时最小化的目标为
+\begin{equation}
+\frac12\sum_{t=1}^{T}\left[\log|R_t|+z_t^\top R_t^{-1}z_t\right],
+\label{eq:week04-dcc-likelihood}
+\end{equation}
+其中省略了与 $a,b$ 无关的项。代码将参数限制在非负区域，并用 $a+b\leq0.999$ 留出平稳性边界；不是事先指定一组参数代替估计。标准化残差的二阶矩须为正定矩阵，Cholesky 分解会在条件不满足时直接报错。
+\begin{lstlisting}[caption={估计DCC参数并构造一步协方差预测},label={lst:week04-dcc-fit}]
+def dcc_filter(z, a, b):
+    qbar = z.T @ z / len(z)
+    q = qbar.copy()
+    loss = 0.0
+    for shock in z:
+        scale = np.sqrt(np.diag(q))
+        correlation = q / np.outer(scale, scale)
+        loss += (np.linalg.slogdet(correlation)[1]
+                 + shock @ np.linalg.solve(correlation, shock)) / 2
+        q = (1-a-b)*qbar + a*np.outer(shock, shock) + b*q
+    return loss, q
+\end{lstlisting}
+
+将递推得到的似然作为目标函数，估计相关参数，再把样本末期的相关矩阵与边际方差预测组合起来。
+
+\begin{lstlisting}[caption={由DCC参数得到下一交易日的协方差},label={lst:week04-dcc-forecast}]
+def forecast_dcc_garch(data):
+    z, variance = fit_marginal_garch(data)
+    np.linalg.cholesky(z.T @ z / len(z))
+    fit = minimize(
+        lambda x: dcc_filter(z, x[0], x[1])[0], [0.03, 0.95],
+        method="SLSQP", bounds=[(0, 0.999), (0, 0.999)],
+        constraints={"type": "ineq", "fun": lambda x: 0.999-x.sum()},
+        options={"ftol": 1e-8, "maxiter": 200}
+    )
+    if not fit.success:
+        raise RuntimeError("DCC未收敛：" + fit.message)
+    a, b = fit.x
+    _, q_next = dcc_filter(z, a, b)
+    scale = np.sqrt(np.diag(q_next))
+    r_next = q_next / np.outer(scale, scale)
+    h_next = r_next * np.sqrt(np.outer(variance, variance))
+    return h_next, {"a": float(a), "b": float(b)}
+\end{lstlisting}
+
+得到 $H_{T+1\mid T}$ 后，可以直接使用同一个最小方差求解函数。两个工具读取相同文件，采用相同权重约束，区别在于协方差的来源。边际模型或 DCC 优化未收敛时停止计算，避免把不可靠的矩阵继续交给优化器。
+\begin{lstlisting}[caption={DCC-GARCH组合优化工具},label={lst:week04-dcc-tool}]
+@tool
+def dcc_garch_markowitz(csv_path: str = "data/ashare_daily.csv",
+                        max_weight: float = 0.6) -> dict:
+    """拟合GARCH(1,1)和DCC(1,1)，预测下一交易日协方差并优化权重。
+    使用真实前复权日收益；仅在明确要求动态风险分析时使用，不下单。
+    """
+    data, _ = load_daily_returns(csv_path)
+    covariance, parameters = forecast_dcc_garch(data)
+    w, status = minimum_variance(covariance, max_weight)
+    return {"method": "DCC-GARCH最小方差", "assets": data.columns.tolist(),
+            "weights": w.tolist(), "as_of": str(data.index[-1]),
+            "horizon": "下一交易日", "dcc_parameters": parameters,
+            "forecast_covariance": covariance.tolist(),
+            "forecast_daily_volatility": float(np.sqrt(w @ covariance @ w)),
+            "solver_status": status}
+
+dcc_result = dcc_garch_markowitz.invoke(request)
+print(dcc_result)
+\end{lstlisting}
+
+比较两个结果时，先核对资产顺序、样本末日和约束，再观察权重差异。经典工具返回年化样本波动率，DCC-GARCH 工具返回下一交易日的条件波动率，两者的期限和含义不同，不宜直接用数值大小判断优劣。参数估计与一步预测使用截至样本末日的数据；若评价预测准确性，还需另留样本外区间。
+
+\section{在连续对话中接入工具}
+\label{sec:week04-agent}
+行情获取和组合优化能够独立执行后，便可以把它们用于对话。林怡可以先说明自己的要求，再提出计算请求，随后追问结果的含义。系统需要在这一过程中选择合适的工具、传入正确参数，并将计算结果与交流上下文联系起来。
+
+\subsection{创建能够调用工具的对话对象}
+模型通过 \texttt{model} 对象接收消息，\texttt{SYSTEM\_PROMPT} 规定智能投资顾问的基本职责。运行时从 \texttt{.env} 读取 \texttt{API\_KEY}、\texttt{BASE\_URL} 和 \texttt{MODEL\_NAME}。这里还需要确认所选模型服务支持工具调用，因为能够进行普通聊天，并不意味着能够返回工具调用请求。
+
+创建对话对象时，将四个工具传入 \texttt{tools} 参数，并在提示词中说明各自的用途\parencite{langchain2026agents}。\texttt{checkpointer} 保存会话状态；\texttt{chat\_v3} 则把会话标识和客户输入传给对话对象，返回本轮回复。
+
+\begin{lstlisting}[caption={创建带行情与计算工具的会话对象},label={lst:week04-7}]
+TOOL_INSTRUCTIONS = CHAT_INSTRUCTIONS + """
+计算给定组合收益时使用portfolio_return。
+获取沪深A股真实日线时使用fetch_daily_data，先明确股票代码与日期。
+对已获取的日线做最小方差优化时使用classic_markowitz，传入CSV路径。
+若本次请求已指定下载后的文件，直接使用该文件计算。
+资产、日期或约束不清楚时先追问，不编造输入。
+明确要求动态条件风险时使用dcc_garch_markowitz；概念解释无需调用工具。
+只能依据工具成功返回的数值解释结果；失败时说明原因。
+区分历史样本风险和未来风险，不声称已经执行交易。
+本章工具不收费、不下单；获取行情需要联网，模型API另计费用。
+"""
+tool_agent = create_agent(
+    model=model, tools=[portfolio_return, fetch_daily_data,
+                 classic_markowitz, dcc_garch_markowitz],
+    system_prompt=TOOL_INSTRUCTIONS, checkpointer=InMemorySaver()
+)
+
+def chat_v3(thread_id, user_input):
+    return chat(thread_id, user_input, agent=tool_agent)
+\end{lstlisting}
+
+一次计算请求通常包含两次模型调用：第一次根据客户要求提出工具调用，第二次读取工具结果并组织回答。若需要先取数再优化，还可能经历更多步骤。因此，一轮客户对话不一定只对应一次模型请求，其开销也会随调用过程变化。
+
+工具调用会使历史中出现新的消息：模型提出的调用请求、程序返回的工具结果，以及随后的解释。它们需要配对保存，不能再把每轮交流简单计为一条客户消息和一条模型回复。这里保留完整历史，以便观察短对话中的调用过程；若需要裁剪上下文，也应避免将调用请求与相应结果拆开。
+
+\subsection{从计算请求到结果解释}
+林怡偏向科技类 ETF，并不意味着她已经选择了某个股票组合。因此，计算之前需要她明确同意采用哪份数据、施加什么约束。下面先记录她的介绍，再使用保存的三只股票日线进行最小方差计算，最后追问权重上限的含义及结果能否保证未来收益。
+
+\begin{lstlisting}[caption={真实行情上的连续对话与工具调用},label={lst:week04-8}]
+print(chat_v3("linyi_v3", CUSTOMER_INPUT))
+print(chat_v3("linyi_v3",
+    "现在只做教学演示，请读取刚下载的data/ashare_daily.csv真实日线，"
+    "对其中贵州茅台、平安银行和招商银行做最小方差优化，"
+    "单个股票权重最多60%。无需重新下载，请用工具计算并说明区间与局限。"))
+print(chat_v3("linyi_v3", "刚才的60%是什么约束？能保证18个月后不亏吗？"))
+\end{lstlisting}
+
+最后一个问题是在解释已有结果，通常无需再次求解。回答应说明，60\%限制的是单只股票在组合中的权重，并不限制组合可能发生的损失；历史样本中的最小方差配置也不能保证18个月后不亏损。若需要换股票或更新区间，则应先获取相应日线，再依据返回的文件路径进行计算。
+
+这里进行的是历史行情上的教学计算，不会执行交易。行情与优化工具不收费，模型服务的 API 费用仍按服务商规则计算。客户同意进行一次示例计算，也不意味着授权系统执行其他操作。
+
+\subsection{查看模型请求与工具消息}
+要判断计算是否真正执行，除了阅读回复，还需要查看保存的调用记录。模型消息中的 \texttt{tool\_calls} 包含工具名称和参数，工具消息中的 \texttt{tool\_call\_id} 则将返回值与具体调用对应起来。下面读取会话历史，分别打印这两部分信息。
+
+\begin{lstlisting}[caption={核对一次工具调用的完整轨迹},label={lst:week04-9}]
+history = get_messages(tool_agent, "linyi_v3")
+for message in history:
+    if getattr(message, "tool_calls", None):
+        print("调用请求：", message.tool_calls)
+    if message.type == "tool":
+        print("调用标识：", message.tool_call_id)
+        print("工具返回：", message.content)
+\end{lstlisting}
+
+对于这次请求，调用记录中的工具应为 \texttt{classic\_markowitz}，文件路径应指向客户指定的日线，权重上限应为0.6。再检查工具是否成功返回，以及回复中的权重和风险是否与返回值相符。\texttt{solver\_status} 只说明数值求解的状态，工具选择是否正确、结果解释是否恰当，仍需要结合客户请求判断。
+
+可以再用另一个会话标识询问``我刚才选了哪些资产？''，观察它是否取得了林怡的记录。每个标识对应各自的消息历史，工具调用及其结果也应保存在相应会话中。新创建的内存保存器没有已有对话，需要重新开始交流。
+
+\subsection{识别调用失败的原因}
+调用失败的原因可能出现在不同环节。参数缺失或类型错误属于输入结构问题；三个资产各自最多占30\%，属于约束不可行；认证、限流和网络错误则来自外部服务。先定位失败环节，才能决定是补齐参数、调整约束，还是检查服务配置。对于未成功的计算，系统应说明原因，请客户澄清或修改要求，而不能自行放宽约束后给出一组权重。
+
+行情、模型服务或数值求解发生异常时，当前单元会停止执行。检查配置或网络后，可以再决定是否重试。需要注意的是，检查点可能已经保存本轮客户输入，因此重试前应先查看会话历史；不能仅凭一次调用报错，就假定整个过程没有留下任何记录。
+
+\subsection{智能投资顾问 v3 的能力与局限}
+智能投资顾问 v3 已经能够把对话中的明确请求交给工具处理：获取真实日线、读取收益数据、求解组合权重，再结合结果回答问题。判断这一过程是否可靠，需要把客户要求、调用参数、工具返回值和最终解释放在一起核对。计算正确，并不自动意味着回答正确；一段看似合理的回答，也不能代替实际执行的计算。
+
+工具使语言理解与数值计算各有依据：模型根据上下文理解请求，程序按照明确规则执行，调用记录则保存两者之间的联系。与此同时，历史数据仍有估计误差，模型仍可能选错工具或误解返回值。可靠的金融分析既需要核对计算，也需要理解方法的适用条件与结果的局限。

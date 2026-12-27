@@ -1,0 +1,13 @@
+langchain>=1,<2
+langgraph
+langchain-openai
+python-dotenv
+numpy
+pandas
+scipy
+nbformat
+baostock
+arch
+
+pydantic>=2,<3
+ipykernel

@@ -1,0 +1,608 @@
+% !TeX root = standalone.tex
+\chapter{条件边与有限循环：在对话中完成服务流程}
+\label{chap:week08}
+第七章已经把智能投资顾问组织成了图工作流：请求整理、请求分类、方案生成和执行处理依次运行，各步骤产生的信息保存在共享状态中。通过图工作流，我们已经能够看清一条请求是怎样沿着不同节点向后执行的，也能观察每一步对状态做了哪些更新。
+不过，如果从客户真正使用系统的过程来看，第七章还有一个明显的缺口：客户画像需要提前准备好，再作为结构化信息交给工作流。也就是说，系统已经会“使用画像”，但还没有把“如何从客户的自然语言中得到画像”这一步接进当前流程。
+
+``从自然语言中提取客户画像''这一能力其实早在第二章就已经实现过，现在，图工作流的基本结构已经清楚了，正好可以把第二章的能力接入图工作流之中。
+但这时，你会发现第七章中的固定边已经不够用了，因为程序不能总是按照同一条路径向后执行：有时画像已经完整，可以继续；有时信息不够，需要先追问；还有可能追问一次以后仍然不完整，需要再次检查。也就是说，工作流需要能够“根据当前情况决定下一步”，并在必要时回到前面的步骤重新执行。
+
+本章将解决这两个问题：我们先学习条件边，让图能够根据当前状态选择不同的后续节点；再学习有限循环，让某些步骤在满足条件之前可以重复执行。随后，我们把画像提取、信息检查和追问接入已有工作流，并继续复用前面已经完成的分类、方案和分析组件，最终形成智能投资顾问 v6。此时，客户可以先用自然语言表达需求，系统便可以在对话过程中逐步补全所需信息，并根据当前状态继续完成后续服务。
+
+\section{条件边与执行路径选择}
+\label{sec:week08-conditional}
+第七章已经用固定边将智能投资顾问的四个处理步骤连接起来，每次运行都按相同顺序经过对应节点。本节先回顾这四个节点及其连接关系，再介绍LangGraph的条件边将如何根据状态选择下一步。随后，我们用一个不调用大模型的简单例子，学习条件边的具体用法，为后面的画像补全流程做好准备。
+
+\subsection{固定流程与条件分支}
+第七章定义并注册了四个节点：请求整理节点 \texttt{normalize}、请求分类节点 \texttt{router}、方案生成节点 \texttt{service\_plan} 和执行节点 \texttt{execute}。它们依次整理客户输入、产生分类结果、生成服务方案，最后处理是否执行分析以及如何执行的问题。图中的固定边将这四个节点按上述顺序连接起来。
+
+其中，请求分类节点 \texttt{router} 只负责将分类结果写入状态。例如，它可以判断客户需要基本面分析还是量化分析，但这两种结果都不会改变该节点之后的固定边：图仍然先进入 \texttt{service\_plan} 生成方案，再进入 \texttt{execute} 处理执行请求。
+\begin{revision}
+真正的分支判断发生在 \texttt{execute} 节点调用的 \texttt{execute\_v5} 内部：
+澄清请求直接返回提示；基本面和量化请求先检查预算与执行许可，
+符合条件后才进入相应分析。
+因此，第七章的图能显示请求经过四个节点，
+但具体选择了哪种处理方式，需要查看执行函数及其返回结果。
+\end{revision}
+
+在 LangGraph 中，\texttt{add\_conditional\_edges()} 用来添加条件边。使用时需要指定从哪个节点开始选择、由哪个路由函数判断，以及函数返回的标签分别对应哪个后续节点。指定节点完成后，框架先将它返回的更新合并到状态，再把更新后的状态交给路由函数，根据返回标签找到并执行相应的后续节点\parencite{lg2026graph0708}。
+
+这里的路由函数与第七章的请求分类节点 \texttt{router} 需要区分。请求分类节点调用大模型判断客户需要哪种服务，并把分类结果保存到状态中；条件边的路由函数则读取已有状态，返回下一步的去向标签。本章{\bf 将数据处理放在节点中，将去向判断放在路由函数中}。下面将通过一个姓名处理的简单例子，具体说明节点、路由函数如何配合。
+
+\subsection{条件分支图的最小示例}
+下面沿用第七章的方法，使用 \texttt{BaseModel} 定义状态，并构建一个根据姓名是否为空选择不同处理方式的图。程序先去掉输入文本首尾的空白字符：如果整理后有姓名，就进入问候节点，生成问候语；如果整理后为空，就进入提示节点，请客户补充姓名。两种输入使用同一张已编译的图，由条件边根据整理后的姓名选择不同路径。
+
+\begin{lstlisting}[caption={构建并运行一个最小条件分支图},label={lst:week08-minimal}]
+from pydantic import BaseModel, Field
+from langgraph.graph import StateGraph, START, END
+
+class NameState(BaseModel):
+    name: str = ""
+    reply: str = ""
+
+def clean_name(state: NameState) -> dict:
+    return {"name": state.name.strip()}
+
+def after_name(state: NameState) -> str:
+    return "ready" if state.name else "missing"
+
+def greet(state: NameState) -> dict:
+    return {"reply": f"{state.name}，您好。"}
+
+def request_name(state: NameState) -> dict:
+    return {"reply": "请问如何称呼您？"}
+
+example_builder = StateGraph(NameState)
+example_builder.add_node("clean", clean_name)
+example_builder.add_node("greet", greet)
+example_builder.add_node("request_name", request_name)
+example_builder.add_edge(START, "clean")
+example_builder.add_conditional_edges("clean", after_name, {
+    "ready": "greet", "missing": "request_name"
+})
+example_builder.add_edge("greet", END)
+example_builder.add_edge("request_name", END)
+example_graph = example_builder.compile()
+
+print(example_graph.invoke({"name": " 林怡 "})["reply"])
+print(example_graph.invoke({"name": " "})["reply"])
+\end{lstlisting}
+
+两次运行分别输出``林怡，您好。''和``请问如何称呼您？''。这是因为 \texttt{after\_name} 根据去掉首尾空白后的姓名选择去向：姓名非空时返回 \texttt{ready}，进入问候节点 \texttt{greet}；姓名为空时返回 \texttt{missing}，进入提示节点 \texttt{request\_name}。其中，\texttt{ready} 和 \texttt{missing} 是路由函数返回的标签，代码中的映射将它们分别对应到具体节点，因此标签与节点不必使用相同的名称。
+
+目前，这张图每次只处理一份输入。姓名为空时，程序虽然会输出``请问如何称呼您？''，但随后就结束运行，不会等待客户回答。要实现多轮补充，还需要让程序接收新的回答，并返回前面的处理步骤再次检查。后文构建画像补全流程时，我们将加入接收回答的节点，以及返回画像提取节点的边，使程序能够根据客户的补充继续处理。
+
+
+\section{多轮对话与用户画像补全}
+\label{sec:week08-profile}
+第七章的工作流需要由调用方提前提供客户画像，本节将第二章实现的画像提取功能接入当前工作流，让客户直接用自然语言介绍自己的情况。大模型先从客户的表达中提取已有信息，程序再检查哪些必要字段仍为空；如果信息不完整，就继续向客户提问。收到新的回答后，在已有画像的基础上补充或更新相关信息，再次判断是否已经具备继续服务的条件。
+例如，林怡第一次提到自己有 50 万元可投资资金，图工作流会先把这一信息记录在客户画像中。如果她随后回答``我的偏好是稳健，服务预算 40 积分''，程序只需要在原有画像中补充风险偏好和服务预算，而不需要重新询问已经确认过的本金信息。随着对话继续，客户画像会逐步完整起来。
+
+本节就围绕这一过程展开：先说明多轮对话中需要在状态里保存哪些信息，再介绍画像提取和追问节点如何配合工作，最后说明如何判断继续追问、进入后续服务流程，或者结束本次服务。客户主动退出、追问次数用尽和提取异常都能结束流程，返回的说明会区分原因。
+
+\subsection{画像补全的状态字段}
+第七章的 \texttt{FinancialAgentState} 已经包含 \texttt{profile} 字段。本章继续用这个字典保存第二章约定的六项信息：姓名、风险偏好、投资本金、服务预算、投资标的和持有期。画像是整个工作流状态中的一个字段，原始需求、服务方案和分析结果仍保存在各自对应的位置。
+
+除了画像，程序还需要保存分析问题、最近提出的追问和客户刚刚给出的回答。这样，提取节点才能理解``40积分''是在回答服务预算的问题。表\ref{tab:week08-state}列出了本节使用的主要字段，其中 \texttt{profile} 沿用第七章，其余字段在本章增加。
+
+\begin{table}[H]
+\centering\small
+\caption{画像补全过程中需要保存的信息}
+\label{tab:week08-state}
+\begin{tabular}{p{0.28\linewidth}p{0.62\linewidth}}
+\toprule
+字段 & 保存的内容\\
+\midrule
+\texttt{profile} & 已提取的六项画像信息，尚不明确的值为 \texttt{None}\\
+\texttt{analysis\_question} & 从对话中整理出的本次分析问题，供分类与分析使用\\
+\texttt{latest\_input} & 客户本轮输入；第一次是原始介绍，随后是补充回答\\
+\texttt{current\_question} & 程序本轮提出的问题，第一次提取时为空\\
+\texttt{missing\_fields} & 提取后仍为空的画像字段名称\\
+\texttt{question\_count} & 已经发起的补充提问轮数\\
+\texttt{max\_questions} & 允许发起的补充提问轮数上限\\
+\texttt{stop\_reason} & 客户结束、输入中止或提取失败等停止原因\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+本章的 \texttt{ConversationState} 直接继承第七章的 \texttt{FinancialAgentState}，并增加画像补全所需的字段。继承的 \texttt{approved} 供第七章在启动图时传入许可。本章在展示方案后取得客户答复，条件边读取方案中的 \texttt{confirmed\_service\_plan} 来决定是否执行。\texttt{user\_input} 保存最初原话，\texttt{latest\_input} 保存本轮回答，\texttt{analysis\_question} 保存从对话中整理出的分析问题。
+
+\begin{lstlisting}[caption={在原有状态中加入本轮回答与追问字段},label={lst:week08-state}]
+from pydantic import Field
+from advisor_lab.ch07_graph import FinancialAgentState
+
+class ConversationState(FinancialAgentState):
+    analysis_question: str = ""
+    latest_input: str = ""
+    current_question: str = ""
+    missing_fields: list[str] = Field(default_factory=list)
+    question_count: int = 0
+    max_questions: int = 3
+    stop_reason: str = ""
+\end{lstlisting}
+
+这些新增字段都使用普通覆盖更新。收到新回答后，\texttt{latest\_input} 保存新内容，不再保留上一轮的原话；此前已经提取出的信息继续保存在 \texttt{profile} 中。运行轨迹 \texttt{path\_trace} 则沿用第七章的追加规则，每个节点只返回自己的名称。
+
+本节的追问与回答都发生在同一次图运行中，状态会在节点之间传递，因此可以直接用画像保留已经收集的信息。第三章已经介绍了保存和读取完整会话历史的方法，本例先将注意力放在一轮服务中的画像补全，不再增加一份消息历史或检查点配置。前面量化 agent 已有的会话记忆仍按原接口使用。
+
+\subsection{客户画像的提取与更新}
+第二章的 \texttt{ClientRequest} 是客户画像的数据模型。六个字段都要出现，尚未提供的值允许为 \texttt{None}。第五至七章由调用方直接传入画像字典，请求整理只读取姓名、风险偏好和服务预算。为演示有限追问循环，本章约定六项画像都补全后才进入分类。服务预算为0表示只接受免费服务，是有效值。
+
+本次还要从自然语言中区分画像信息与分析任务。例如，“服务预算40积分”更新画像，“根据文档总结科创50ETF的集中度风险”说明要处理的问题。因此，提取链一次返回两项内容：由 \texttt{ClientRequest} 校验的画像，以及整理后的分析问题。每轮都提供最初原话、已有画像、已有问题和本轮问答，使客户可以补充或更正先前的信息。
+
+\begin{lstlisting}[style=revisioncode,caption={让提取链在已有画像上补充信息},label={lst:week08-profile-chain}]
+import json
+from pydantic import BaseModel
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import PydanticOutputParser
+from advisor_lab.ch01_basics import SYSTEM_PROMPT
+from advisor_lab.ch02_profile import ClientRequest, QUESTIONS
+
+class ProfileUpdate(BaseModel):
+    profile: ClientRequest
+    analysis_question: str
+
+def build_profile_chain(model):
+    parser = PydanticOutputParser(pydantic_object=ProfileUpdate)
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT + "\n"
+         "更新完整画像和本次分析问题。画像保留本轮未涉及的字段，"
+         "明确更正时更新，否认旧值但没有新值时填null，不猜测。"
+         "风险偏好：保守low、稳健medium_low、中等medium、"
+         "积极medium_high、激进high。本金用元，服务预算用积分，可为0。"
+         "一个月按30天，一年按365天。只记录明确标的，不推测代码。"
+         "分析问题保留客户要求的任务、所依据的材料或数据、相关标的及计算条件。"
+         "客户更正时使用新值，保留并列任务，不自行选择服务。"
+         "不附加姓名、服务积分或无关画像；没有提出任务时返回空字符串。"
+         "只提取信息，不执行分析。\n{format_instructions}"),
+        ("human", "最初原话：{original}\n已有画像：{profile}\n"
+         "已有分析问题：{task}\n本轮追问：{question}\n客户回答：{answer}"),
+    ]).partial(format_instructions=parser.get_format_instructions())
+    return prompt | model | parser
+\end{lstlisting}
+
+例如，已有画像记录了50万元本金，而客户只补充风险偏好和服务预算，更新结果中仍应保留50万元。这里让模型返回完整的六字段画像，再替换 \texttt{profile}，而不是把本轮回答单独提取成一份画像后直接覆盖旧值。首次调用时，六个字段都初始化为 \texttt{None}，客户最初的介绍作为本轮输入。
+
+提示词明确了更新规则，但模型仍可能误改金额、漏掉已有信息或错误理解更正。\texttt{ClientRequest} 只能检查字段类型和允许值，不能核实客户事实。运行时应对照输入检查画像，尤其关注本轮没有提到的已知字段是否被保留。风险偏好仍记录客户明确表达的偏好，不代表正式风险测评。
+
+\subsection{画像完整性与路由条件}
+提取节点把返回对象中的 \texttt{profile} 用 \texttt{model\_dump()} 转为字典，再按第二章的追问字典 \texttt{QUESTIONS} 检查哪些字段仍为 \texttt{None}。分析问题单独写入状态，随后由路由函数检查提取是否成功、画像是否完整和剩余提问次数。
+
+\begin{lstlisting}[caption={更新画像并根据缺失字段选择去向},label={lst:week08-extract}]
+def extract_profile_node(state: ConversationState, *, profile_chain) -> dict:
+    try:
+        update = profile_chain.invoke({
+            "original": state.user_input,
+            "profile": json.dumps(state.profile, ensure_ascii=False),
+            "task": state.analysis_question,
+            "question": state.current_question,
+            "answer": state.latest_input,
+        })
+        profile = update.profile.model_dump()
+    except Exception as exc:
+        return {
+            "stop_reason": "画像提取未完成，请检查模型服务与输出格式。"
+                           f"错误类型：{type(exc).__name__}",
+            "path_trace": ["extract_profile"]
+        }
+    return {
+        "profile": profile,
+        "analysis_question": update.analysis_question.strip(),
+        "missing_fields": [key for key in QUESTIONS if profile[key] is None],
+        "path_trace": ["extract_profile"]
+    }
+
+def after_profile(state: ConversationState) -> str:
+    if state.stop_reason:
+        return "finish"
+    if not state.missing_fields:
+        return "ready"
+    if state.question_count >= state.max_questions:
+        return "finish"
+    return "ask"
+\end{lstlisting}
+
+\texttt{ready} 表示画像已经完整，可以进入请求整理；\texttt{ask} 表示仍缺信息且还允许追问；\texttt{finish} 表示本次需要结束。这里先检查完整性，再检查次数上限，所以最后一轮回答即使用尽了允许次数，只要信息刚好补全，仍可继续服务。
+
+提取失败时，节点返回停止原因，不会把服务异常当成客户没有回答，也不会通过继续追问掩盖问题。此时应检查模型配置、网络、认证或输出格式，再重新发起请求。
+
+\subsection{补充提问与循环出口}
+追问节点根据 \texttt{missing\_fields}，从 \texttt{QUESTIONS} 中取出对应的问题，再用 \texttt{input()} 接收客户回答。问题和新回答写回状态后，图返回提取节点，继续更新同一份画像。一次展示问题并接收回答计为一轮，不按缺失字段的个数计数。
+
+\begin{lstlisting}[caption={保存本轮追问和客户回答},label={lst:week08-ask}]
+def ask_profile_node(state: ConversationState) -> dict:
+    question = "\n".join(QUESTIONS[key] for key in state.missing_fields)
+    update = {
+        "current_question": question,
+        "question_count": state.question_count + 1,
+        "path_trace": ["ask_profile"]
+    }
+    print("顾问：\n" + question)
+    try:
+        answer = input("客户（可输入结束）：").strip()
+    except (EOFError, KeyboardInterrupt):
+        return {**update, "stop_reason": "输入已中止，未进入分析。"}
+    update["latest_input"] = answer
+    if answer in {"结束", "退出"}:
+        return {**update, "stop_reason": "客户结束画像补充，未进入分析。"}
+    if not answer:
+        return {**update, "stop_reason": "未收到补充内容，未进入分析。"}
+    return update
+
+def after_ask(state: ConversationState) -> str:
+    return "finish" if state.stop_reason else "extract"
+\end{lstlisting}
+
+这个节点不修改 \texttt{profile}，所以已有画像会原样保留。它只更新本轮问题、回答和追问次数；下一次进入提取节点时，这些内容与已有画像一起传给提取链。由此，前面的介绍已经变成画像中的字段，新回答再补充尚缺的信息。
+
+客户输入``结束''或``退出''、提交空白回答，或中止输入时，流程直接返回说明，不再提取。如果最多允许追问 $m$ 轮，提取节点最多运行 $m+1$ 次：首次介绍一次，每轮有效补充后一次。\texttt{max\_questions=0} 则表示只提取最初输入，不再追问。
+
+这些条件使循环有明确出口。框架的 \texttt{recursion\_limit} 限制图执行的步数，与追问轮数不是一回事；本章的正常结束仍依靠字段检查、追问次数和客户选择，最后的入口会为正常执行预留足够步数\parencite{lg2026graph0708}。
+
+\section{服务方案与分析执行}
+\label{sec:week08-service}
+画像齐全后，系统应回到前几章已经建立的服务流程。本节复用第七章的整理、分类和方案节点，将客户补充的信息交给分类与分析，并把方案展示、客户选择及分析分发放进同一张图。这里新增的是节点之间的连接，原有工具和材料分析能力继续使用。
+
+\subsection{分析请求的整理与分类}
+第七章的请求整理节点已经能检查服务预算，并把客户信息写入业务字典。本章先调用该节点，再把本轮整理好的分析问题写入 \texttt{ctx["query"]}。例如，林怡先要求根据文档总结科技类ETF的集中度风险，随后说明具体标的是科创50ETF。即使最后一条回答只有“40积分”，分析问题仍应保留材料解读任务和已明确的标的，积分写入服务预算字段。
+
+\begin{lstlisting}[caption={将整理后的分析问题交给已有业务节点},label={lst:week08-normalize}]
+from advisor_lab.ch07_graph import normalize_node
+
+def normalize_v6_node(state: ConversationState) -> dict:
+    update = normalize_node(state)
+    update["ctx"]["query"] = state.analysis_question or "客户尚未说明分析任务"
+    return update
+\end{lstlisting}
+
+分类与方案生成直接使用第七章函数库中的节点。\texttt{build\_router\_node(model)} 创建使用指定模型的分类节点，\texttt{service\_plan\_node} 根据分类生成方案。两者都读取共享状态，可以直接注册到本章的新图。若客户只提供了画像、没有明确任务，仍按第五章的规则归入 \texttt{clarify}。
+
+\subsection{服务方案的展示与确认}
+\begin{revision}
+客户看到方案并决定是否执行，就是人在回路中的一次决策（human-in-the-loop，HITL）。
+第五、六章在 Notebook 中先调用方案生成函数，再用 \texttt{input()} 等待客户选择，将答复作为 \texttt{approved} 传入执行函数。
+第七章在启动图时预先传入这个许可。第八章将提问移入 \texttt{confirm\_plan} 节点，图运行到这里才等待答复，收到后在同一次调用中继续。第九章将介绍如何保存进度，让客户稍后回复并恢复执行。
+基本面或量化方案生成后，先展示服务内容与所需积分：
+预算不足时返回说明，预算允许时接收客户选择，只有回复“同意”才执行当前方案。
+若分类为 \texttt{clarify}，则在确认节点跳过提问，随后进入澄清节点。
+\end{revision}
+
+\begin{lstlisting}[style=revisioncode,caption={在图中展示方案并接收确认},label={lst:week08-confirm}]
+from langgraph.graph import END
+
+def confirm_plan_node(state: ConversationState) -> dict:
+    plan = state.ctx["plan"]
+    update = {"path_trace": ["confirm_plan"]}
+    if plan.route == "clarify":
+        return update
+
+    budget = state.ctx["service_budget"]
+    print("服务方案：", plan.name, "所需积分：", plan.total_fee)
+    print("本次预算：", budget)
+    approved = False
+    if plan.total_fee > budget:
+        message = "积分预算不足，未执行分析。请调整预算后重新发起请求。"
+    else:
+        try:
+            choice = input("是否执行当前方案？请输入同意或取消：").strip()
+        except (EOFError, KeyboardInterrupt):
+            choice = ""
+        approved = choice == "同意"
+        message = "本次方案未获同意，未执行分析。"
+
+    plan = plan.model_copy()
+    plan.confirmed_service_plan = "approved" if approved else "rejected"
+    update["ctx"] = {**state.ctx, "plan": plan}
+    if not approved:
+        update["result"] = {"report": message}
+    return update
+
+
+def after_confirm(state: ConversationState) -> str:
+    plan = state.ctx["plan"]
+    if plan.route == "clarify" or plan.confirmed_service_plan == "approved":
+        return plan.route
+    return END
+\end{lstlisting}
+
+确认节点复制已展示的收费方案，把同意或拒绝记在 \texttt{plan.confirmed\_service\_plan} 中。条件边直接读取这个字段：同意就返回方案的类别，拒绝或预算不足就结束。澄清请求跳过确认提问，直接返回 \texttt{clarify}。
+
+\begin{revision}
+确认采用固定答复词，便于直接检查客户是否允许执行。
+客户可以用自然语言描述需求和补充画像；
+若希望修改已经展示的任务、画像或预算，
+可先取消当前方案，再带着修正后的信息重新发起请求。
+服务积分沿用第五章的教学含义，与投资本金和实际 API 费用分别计算。
+\end{revision}
+
+\subsection{分析节点与条件分发}
+\begin{revision}
+第七章由统一的 \texttt{execute} 节点在内部选择分析链。本章把这一步移到图的条件边上，用第五章的分类标签命名三个节点，运行轨迹由此能显示实际走过的分支：
+\texttt{fundamental} 进入材料分析节点，
+\texttt{quantitative} 进入量化节点，\texttt{clarify} 进入澄清节点。
+财报、研报和公告等材料由同一条 RAG 链处理，不再另外设置新闻或综合分析分支。
+\end{revision}
+
+\begin{revision}
+下面三个节点分别调用已有组件。第六章的 \texttt{fundamental\_chain} 接收业务字典，从中读取分析问题进行检索。第五章函数库的 \texttt{build\_analysis\_chains(chat\_v3)} 提供量化分析链和需求澄清链。
+结果均用 \texttt{report} 保存回答，材料分析另外保留引用与证据字段；
+量化与澄清组件返回的文本直接放入 \texttt{report}。
+\end{revision}
+
+\begin{lstlisting}[style=revisioncode,caption={将基本面、量化与澄清组件封装为节点},label={lst:week08-analysis}]
+def fundamental_node(state: ConversationState, *, fundamental_chain) -> dict:
+    result = fundamental_chain.invoke(state.ctx)
+    return {"result": result, "path_trace": ["fundamental"]}
+
+
+def quantitative_node(state: ConversationState, *, quantitative_chain) -> dict:
+    result = {"report": quantitative_chain.invoke(state.ctx)}
+    return {"result": result, "path_trace": ["quantitative"]}
+
+
+def clarify_node(state: ConversationState, *, clarify_chain) -> dict:
+    result = {"report": clarify_chain.invoke(state.ctx)}
+    return {"result": result, "path_trace": ["clarify"]}
+\end{lstlisting}
+
+\begin{revision}
+这里由图中的条件边完成路径选择，因此不再调用内部负责分发的
+\texttt{branch}，被选中的分析组件本身继续复用。
+量化节点仍通过 \texttt{quantitative\_chain} 将问题和会话标识交给
+\texttt{chat\_v3}，沿用已有工具与会话记忆。
+\end{revision}
+
+\begin{revision}
+材料分析保留第六章的引用与证据不足说明。
+画像循环用于向客户补充输入，RAG 用于依据文档回答问题；
+本章不增加检索改写循环。
+判断分析是否完成，应核对材料引用或工具返回结果，
+不能仅凭图已经结束就认定结论正确。
+\end{revision}
+
+\subsection{图中的分支与循环}
+至此，可以把画像收集和服务执行连成一张图。画像提取失败、追问达到上限或客户退出时，\texttt{stop\_profile} 节点写入原因和仍缺的字段。进入服务流程后，确认节点可以直接返回拒绝或预算不足的说明，三个业务分支也能直接返回各自的结果。
+
+\begin{lstlisting}[style=revisioncode,caption={保留停止原因与未完成信息},label={lst:week08-finalize}]
+def stop_profile_node(state: ConversationState) -> dict:
+    reason = state.stop_reason or "已达到追问上限，画像仍不完整，未进入分析。"
+    if state.missing_fields:
+        reason += "\n尚需补充：" + "；".join(QUESTIONS[k] for k in state.missing_fields)
+    return {"result": {"report": reason}, "path_trace": ["stop_profile"]}
+\end{lstlisting}
+
+\begin{revision}
+图\ref{fig:week08-flow}展示主要控制关系。
+画像不完整时，追问回路可以重复运行；
+画像完整后，整理、分类和方案生成按固定顺序推进。
+基本面和量化分析需要预算充足且客户同意，澄清请求经过确认节点时跳过提问，再进入澄清节点。
+\end{revision}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[every node/.style={font=\small},
+box/.style={draw,rounded corners,minimum width=3cm,minimum height=0.7cm},
+arr/.style={-Stealth}]
+\node[box] (extract) at (0,0) {提取画像并检查缺失};
+\node[box] (ask) at (6,0) {追问并接收回答};
+\node[box] (normalize) at (0,-1.5) {整理请求};
+\node[box] (route) at (0,-2.7) {请求分类};
+\node[box] (plan) at (0,-3.9) {生成服务方案};
+\node[box] (confirm) at (0,-5.1) {展示方案并检查确认};
+\node[box] (analysis) at (0,-6.6) {\textcolor{revisionblue}{执行选定的处理节点}};
+\node[box] (stop) at (6,-3.3) {画像停止说明};
+\node[box] (finish) at (6,-6.6) {结束（END）};
+\draw[arr] (extract)--node[above,font=\footnotesize]{缺失且可追问}(ask);
+\draw[arr] (ask.north) -- (6,1.1) -- node[above]{收到补充}(0,1.1) -- (extract.north);
+\draw[arr] (extract)--node[left]{画像齐全}(normalize);
+\draw[arr] (normalize)--(route);
+\draw[arr] (route)--(plan);
+\draw[arr] (plan)--(confirm);
+\draw[arr] (confirm)--node[left,font=\footnotesize]{已同意或需求澄清}(analysis);
+\draw[arr] (confirm.east) -- node[above]{未通过}(4.1,-5.1) -- (finish.north west);
+\draw[arr] (stop.south) -- (finish.north);
+\draw[arr] (analysis)--node[above]{本轮分析结束}(finish);
+\draw[arr] (ask.south) -- node[right]{退出或中止}(stop.north);
+\draw[arr] ([xshift=-6mm]extract.north) |- (8.3,1.9) --
+ node[right,align=left,font=\footnotesize]{提取失败或\\达上限仍缺项}(8.3,-3.3) -- (stop.east);
+\end{tikzpicture}
+\caption{通过画像补全循环进入服务流程}
+\label{fig:week08-flow}
+\end{figure}
+
+代码清单\ref{lst:week08-graph}将这张图落实为节点和边。\texttt{after\_profile} 的三个标签对应继续、追问与结束；\texttt{after\_ask} 决定是否回到提取。服务部分则根据方案类别与确认结果分发。下面用 Python 的 \texttt{partial} 在建图时为节点绑定所用的链。运行时图只需传入当前状态。
+
+\begin{lstlisting}[style=revisioncode,caption={构建画像补全与服务执行图},label={lst:week08-graph}]
+from functools import partial
+from advisor_lab.ch05_workflow import build_analysis_chains
+from advisor_lab.ch07_graph import build_router_node, service_plan_node
+
+profile_chain = build_profile_chain(model)
+quantitative_chain, clarify_chain = build_analysis_chains(chat_v3)
+conversation_builder = StateGraph(ConversationState)
+conversation_builder.add_node(
+    "extract_profile", partial(extract_profile_node, profile_chain=profile_chain)
+)
+conversation_builder.add_node("ask_profile", ask_profile_node)
+conversation_builder.add_node("normalize", normalize_v6_node)
+conversation_builder.add_node("router", build_router_node(model))
+conversation_builder.add_node("service_plan", service_plan_node)
+conversation_builder.add_node("confirm_plan", confirm_plan_node)
+conversation_builder.add_node(
+    "fundamental",
+    partial(fundamental_node, fundamental_chain=fundamental_chain),
+)
+conversation_builder.add_node(
+    "quantitative",
+    partial(quantitative_node, quantitative_chain=quantitative_chain),
+)
+conversation_builder.add_node(
+    "clarify", partial(clarify_node, clarify_chain=clarify_chain)
+)
+conversation_builder.add_node("stop_profile", stop_profile_node)
+
+conversation_builder.add_edge(START, "extract_profile")
+conversation_builder.add_conditional_edges(
+    "extract_profile",
+    after_profile,
+    {"ready": "normalize", "ask": "ask_profile", "finish": "stop_profile"},
+)
+conversation_builder.add_conditional_edges(
+    "ask_profile",
+    after_ask,
+    {"extract": "extract_profile", "finish": "stop_profile"},
+)
+conversation_builder.add_edge("normalize", "router")
+conversation_builder.add_edge("router", "service_plan")
+conversation_builder.add_edge("service_plan", "confirm_plan")
+conversation_builder.add_conditional_edges(
+    "confirm_plan",
+    after_confirm,
+    ["fundamental", "quantitative", "clarify", END],
+)
+for name in ["fundamental", "quantitative", "clarify", "stop_profile"]:
+    conversation_builder.add_edge(name, END)
+conversation_graph = conversation_builder.compile()
+\end{lstlisting}
+
+这张图在一次调用中完成画像收集和服务处理，节点之间直接传递状态。每次追问和回答都发生在这次调用中，下一节点可以直接读取上一节点写入的画像。
+
+\begin{revision}
+三个业务节点和画像停止节点写入结果后都直接通向 \texttt{END}。
+这里的 Python \texttt{for} 只是在构建图时重复添加边；
+运行时只有画像追问的返回边会使处理步骤重复执行。
+\end{revision}
+
+\section{完整工作流的运行与检查}
+\label{sec:week08-check}
+完整图已经能够接收客户补充和方案确认，本节给出统一入口，并通过林怡的案例观察画像、路径和结果。检查时先判断控制流程是否按规则运行，再对照原话、引用和工具消息核对业务内容，不能仅凭图顺利结束就认定分析正确。
+
+\subsection{对话工作流的调用入口}
+下面的入口不再接收人工填写的 \texttt{profile} 或预先指定的 \texttt{approved}。客户画像由提取节点产生，执行许可由方案确认节点产生；调用方只需给出最初需求、会话标识和追问上限。
+
+\begin{lstlisting}[caption={定义智能投资顾问 v6 的对话入口},label={lst:week08-entry}]
+def invest_advisor_v6(user_input: str, thread_id: str = "linyi_v6",
+                      *, max_questions: int = 3) -> dict:
+    if not isinstance(user_input, str) or not user_input.strip():
+        raise ValueError("请用自然语言说明本次需求")
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise ValueError("会话标识不能为空")
+    if type(max_questions) is not int or max_questions < 0:
+        raise ValueError("max_questions应为非负整数")
+    initial = {
+        "user_input": user_input.strip(), "thread_id": thread_id.strip(),
+        "latest_input": user_input.strip(),
+        "profile": {key: None for key in QUESTIONS},
+        "question_count": 0, "max_questions": max_questions,
+        "path_trace": []
+    }
+    try:
+        return conversation_graph.invoke(
+            initial, config={"recursion_limit": 20 + 3 * max_questions}
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "工作流运行中止，请检查模型服务、配置及节点输入。"
+            "本次未正常返回结果，不要将中止当作分析成功。"
+        ) from exc
+\end{lstlisting}
+
+入口把最初需求同时写入 \texttt{user\_input} 和 \texttt{latest\_input}，并建立六字段均为空的画像。之后，图在同一次运行中完成追问、画像更新、方案生成和执行处理。每次重新调用这个入口，外层工作流都会从新的画像和计数开始，不会自动接续上一次返回的状态。
+
+\texttt{thread\_id} 继续传给已有的量化组件，用于其原有会话功能；本章不把它用于保存外层工作流。\texttt{max\_questions=0} 时，最初输入提取完整便继续，否则返回缺失说明。代码中的 \texttt{20 + 3 * max\_questions} 是图的步数上限。每增加一轮有效追问，图会多经过追问、提取两个节点。这里为每轮预留三步，并为首次提取和后续服务预留二十步；实际追问次数仍由 \texttt{max\_questions} 控制。
+
+
+
+\subsection{林怡案例的画像补全过程}
+\begin{revision}
+本章将 \texttt{CUSTOMER\_INPUT} 调整为下面这段介绍，变量名保持不变。
+它提供明确的材料解读任务，暂时保留风险偏好、具体标的和服务预算的缺口，
+以便观察图怎样追问并补充信息。
+运行后，程序会打印缺失字段的问题并等待客户回答。
+\end{revision}
+
+\begin{lstlisting}[style=revisioncode,caption={运行多轮画像补全与服务确认},label={lst:week08-demo}]
+CUSTOMER_INPUT = (
+    "你好，我叫林怡，有50万元用于投资，计划持有三年。"
+    "想根据已有文档总结科技类ETF的集中度风险，并标明依据。"
+    "请先告诉我服务内容和费用，不要自动执行分析。"
+)
+state = invest_advisor_v6(CUSTOMER_INPUT, thread_id="linyi_v6_case")
+print("最终画像：", state["profile"])
+print("补充提问轮数：", state["question_count"])
+print("运行轨迹：", state["path_trace"])
+print("处理结果：", state["result"])
+\end{lstlisting}
+
+当程序追问时，可以回答``我的风险偏好是稳健，希望分析科创50ETF，教学服务预算是40积分。''随后对照最初输入和补充回答，检查风险偏好是否为 \texttt{medium\_low}，投资本金是否为500000元，服务预算是否为40积分，以及三年是否按约定转换为1095天。标的名称应忠于客户原话，不要求模型自行补出证券代码。
+
+这些是依据输入应核对的字段值，不是声称已经取得的真实模型运行结果。模型版本、提示词和服务商实现都可能影响提取与分类，因此具体追问和路径应以实际输出为准。如果提取错误地填写了未提供的信息，即使流程继续，也应记录为提取问题。
+
+\begin{revision}
+基本面或量化方案展示后，客户回复“同意”才进入对应分析节点。
+若实际分类为基本面，且一轮回答补全了画像，
+轨迹应依次经过提取、追问、再次提取、整理、分类、方案生成、
+确认和基本面材料分析，轨迹的最后一个节点是 \texttt{fundamental}。
+客户取消或预算不足时跳过专业分析；
+分类为 \texttt{clarify} 时直接返回澄清提示。
+材料不足时，RAG 仍需说明无法确认的内容并保留实际引用。
+\end{revision}
+
+\subsection{运行结束时的状态检查}
+完整入口返回后，可以直接检查得到的状态字典，无须重新运行图。画像说明已经收集到什么信息，最近的问题和回答说明最后一次补充了什么，运行轨迹说明实际经过了哪些节点。
+
+\begin{lstlisting}[caption={检查当前画像、本轮回答与分析输入},label={lst:week08-inspect}]
+for key in QUESTIONS:
+    print(key, state["profile"].get(key))
+print("最近的追问：", state.get("current_question", ""))
+print("最近的输入：", state["latest_input"])
+print("分析使用的请求：", state.get("ctx", {}).get("query", "尚未进入服务"))
+print("运行轨迹：", state["path_trace"])
+\end{lstlisting}
+
+例如，最近的输入只有``稳健，40积分''，但画像仍应保留之前提供的姓名、本金、标的和持有期。可对照最初的材料解读任务与后来明确的标的，核对分析问题是否保留了这两项信息。如果前面已知的字段在补充后消失，应检查传给提取链的已有画像和更新提示词，而不是仅检查最后一句回答。
+
+这里保存的是本次运行结束时的字段值，不是完整聊天记录。\texttt{latest\_input} 和 \texttt{current\_question} 每轮都会被更新，只有已提取的信息在 \texttt{profile} 中继续保留。若需要逐步观察画像怎样变化，可以沿用第七章的 \texttt{stream()} 查看节点更新；那会实际运行图，而不是读取本次调用的历史。
+
+\subsection{循环出口与分析路径的检验}
+\begin{revision}
+运行时，可以按表\ref{tab:week08-checks}逐项检查画像补全和服务执行。
+先查看实际经过的节点、追问次数及是否调用分析组件，
+再对照客户原话核对画像，并检查报告引用或工具结果。
+路径符合规则只能说明流程按预期推进，不能代替对提取内容和分析结论的核对。
+\end{revision}
+
+\begin{table}[H]
+\centering\small
+\caption{画像补全与服务执行的主要检查场景}
+\label{tab:week08-checks}
+\begin{tabular}{p{0.29\linewidth}p{0.61\linewidth}}
+\toprule
+场景 & 应检查的行为\\
+\midrule
+初次输入已完整 & 不进入画像追问，继续生成方案\\
+一次或多次补充后完整 & 保留之前的信息，完整后立即离开循环\\
+最后一轮恰好补全 & 即使轮数达到上限，也允许继续服务\\
+持续缺失或客户结束 & 不进入分类和分析，返回缺失或停止说明\\
+服务预算为0 & 不作为缺失字段；收费服务仍因预算不足而停止\\
+收费方案未获同意 & 保留方案，不调用分析组件\\
+\rev{两类分析与需求澄清} & \rev{分析经确认后进入对应节点；澄清直接返回提示}\\
+\rev{提取或分析异常} & \rev{返回提取失败说明或中止运行，不编造分析结果}\\
+新回答只补充部分字段 & 提取时读入已有画像，更新结果保留此前已知信息\\
+重新调用入口 & 外层画像、许可、计数和轨迹从初始值开始\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{revision}
+路径检查还应核对数量关系：
+若成功接收并提取了 $k$ 轮补充，提取节点应出现 $k+1$ 次，
+若每次追问都收到有效补充，追问节点也出现 $k$ 次；若客户在下一次追问时退出，则出现 $k+1$ 次。追问总次数始终受预设上限约束。
+基本面和量化分析在预算不足或未同意时的调用次数应为0；
+澄清提示不属于专业分析，不需要执行许可。
+路径符合规则后，再核对画像原话、材料引用和工具输出。
+\end{revision}
+
+至此，智能投资顾问 v6 已经把第二章的画像提取接入第七章的图工作流。客户通过自然语言提出需求并补充信息，图根据完整性决定追问或继续，根据预算与客户选择决定是否执行收费分析，再按既定方案选择分析节点。条件边表达去向，回到提取节点的边形成循环，计数器与停止条件共同限制循环。
+
+当前交互通过 \texttt{input()} 在同一次调用中完成，画像和其他字段随状态在节点之间传递。本次调用结束后，调用方可以查看返回的状态。再次启动入口时，画像会从空值开始收集。下一章将说明怎样保存图的执行进度，使客户可以稍后回来，从上次停下的位置继续。

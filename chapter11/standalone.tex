@@ -1,0 +1,15 @@
+% !TeX TXS-program:compile = txs:///xelatex | txs:///bibtex | txs:///xelatex | txs:///xelatex
+% !TeX TXS-program:bibliography = txs:///bibtex
+% !TeX TXS-program:quick = txs:///compile | txs:///view
+\documentclass[UTF8,openany,oneside,12pt]{book}
+\providecommand{\BookRoot}{..}
+\input{\BookRoot/preamble.tex}
+\begin{document}
+\frontmatter
+\tableofcontents
+\mainmatter
+\setcounter{chapter}{10}
+\input{\BookRoot/chapter11/week11_chapter.tex}
+
+\printbibliography[heading=bibintoc,title={参考文献}]
+\end{document}

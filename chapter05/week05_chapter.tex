@@ -1,0 +1,864 @@
+% !TeX root = standalone.tex
+\chapter{工作流：链与路由}
+\label{chap:week05}
+%{\color{red}@开篇词的逻辑不是很清晰，没有厘清create agent和LCEL chain之间的区别，各自擅长场景，以及在金融智能体中分别擅长处理哪些任务，怎么互补协调完成更大的任务？等等@}第四章中，智能投资顾问 v3 已经能够获取真实日线、调用组合优化工具，并结合计算结果接续对话。我们使用 \texttt{create\_agent} 创建会话对象，由框架管理模型提出调用、程序执行工具、模型读取结果这一过程。一轮对话可以包含多次模型请求和工具调用，第三章介绍的检查点则负责保存相应消息。
+%
+%{\color{red}@这个举例场景是不是不是能很好的说明LCEL chain的专属场景？？？@}现在，林怡提出一个新的要求：``这次先帮我判断应该做哪类分析，把服务内容和所需积分告诉我，等我同意后再继续。''这里新增的问题是服务流程如何安排：先理解请求，再列出方案，最后执行选定的分析。即使 agent 能够自主选择工具，这些先后关系仍需要由程序明确规定。
+%{\color{red}@LCEL chain 是开发者预先设计好执行流程，让模型按照流程完成任务；create\_agent 则是让模型根据当前情况决定下一步做什么，包括是否调用工具、调用哪个工具。如果你已经能够明确写出整个任务的执行步骤，而且每次都应该按照相同顺序执行，那么优先使用 LCEL。如果你无法事先确定每次任务需要调用哪些工具、调用几次、先后顺序如何，需要模型根据上下文作出选择，那么优先使用create\_agent。 
+%	
+%LCEL chain 擅长处理流程明确、步骤固定、输入输出相对确定的任务。例如，金融数据清洗、收益率计算、风险指标计算、客户风险评估以及结构化报告生成。这类任务的特点是，开发者能够事先设计好每一步的处理逻辑，不需要大模型自主决定下一步做什么。使用 LCEL 可以获得更高的可控性、可重复性和执行稳定性。
+%	
+%create\_agent 则更擅长处理目标明确但具体执行路径不确定的任务。例如，用户要求进行一项投资分析，Agent 需要根据用户意图判断是否需要获取行情、调用哪种分析工具、是否需要进一步计算，以及如何根据中间结果调整后续行动。这类任务的关键不是简单地执行预设流程，而是让大模型承担任务理解、工具选择和执行协调的角色。
+%	
+%因此，两者并非替代关系，而是互补关系：LCEL 解决的是如何可靠地执行一个确定的流程，Agent 解决的是面对一个开放式任务，应该选择什么流程、调用什么工具以及如何推进任务。 在实际金融智能体开发中，更合理的架构往往是让 Agent 负责高层任务规划和工具调度，让 LCEL 负责具体、标准化的金融分析流程。@}
+%
+%本章学习的链（chain），就是把若干处理步骤按既定顺序连接起来。\textbf{agent 与 chain 可以配合使用：外层工作流规定先做什么、何时继续，内层 agent 根据具体请求选择工具。}因此，本章保留第四章的工具与会话入口，在需要计算的路径中继续调用它；输入整理、路由分类和方案展示则作为独立步骤连接起来。这与官方文档中工作流和 agent 的职责区分一致\parencite{lc2026workflow05}。
+%
+%本章仍分为四节：先用简单例子认识线性链，再学习如何保留中间信息，随后根据请求选择分析路径，最后加入失败处理与方案确认，形成智能投资顾问 v4。我们使用 LangChain Expression Language（LCEL）组合组件，只介绍完成本章流程所需的接口。
+
+%{\color{red}@可能的一个版本？：上一章介绍了基于 create\_agent 的智能体构建方法。Agent 能够理解用户需求，根据当前上下文自主判断是否调用工具、选择合适的工具，并根据执行结果决定下一步行动。这种自主决策机制使其能够处理执行路径不完全确定的开放式任务。
+%	
+%	然而，在实际金融业务中，一个完整的智能应用往往并不是由一个 Agent 独立完成所有工作。许多金融业务具有明确的处理流程和业务规范，需要按照预先设定的步骤组织数据处理、模型分析和结果生成；与此同时，某些具体环节又可能涉及复杂的任务判断和工具调用，需要 Agent 发挥自主决策能力。
+%	
+%	例如，一个金融智能投顾系统可以按照既定流程完成客户需求识别、服务类型判断、专业分析和报告生成。系统首先需要根据客户需求选择相应的业务分支，不同分支可能对应不同的分析流程；在某些复杂分析环节，还可以引入 Agent，自主选择和调用专业工具完成具体任务。
+%	
+%	这就引出了一个新的问题：如何将提示词模板、大语言模型、输出解析器、任务路由以及 Agent 等不同组件组织起来，使它们按照业务需求协同工作，形成一个完整、可控且具有一定灵活性的金融业务流程？
+%	
+%	在第二章介绍输入输出解析时，我们已经初步接触了 LangChain Expression Language（LCEL），并通过管道操作符将提示词模板、大语言模型和输出解析器连接起来，构建简单的处理链。本章将在此基础上进一步拓展 LCEL 的应用：不再局限于单个任务中的组件连接，而是从更高层次学习如何通过 Chain 组合不同处理环节，利用 Router （解释之???） 实现不同业务流程之间的动态分流，并进一步探讨如何将 Agent 集成到更高层次的工作流中。
+%	
+%	通过本章学习，我们将从上一章关注单个 Agent 如何自主执行任务，进一步转向完整金融应用的工作流设计与编排。@}
+%	
+{
+
+上一章介绍了基于 create\_agent 的智能体构建方法，agent 能够理解用户需求，根据当前上下文自主判断是否调用工具、选择合适的工具，并根据执行结果决定下一步行动。这种自主决策机制使其能够处理执行路径不完全确定的开放式任务。
+然而，在实际金融业务中，一个完整的智能应用往往并不是由一个 agent 独立完成所有工作。许多金融业务具有明确的处理流程和业务规范，需要按照预先设定的步骤组织数据处理、模型分析和结果生成；与此同时，某些具体环节又可能涉及复杂的任务判断和工具调用，需要 agent 发挥自主决策能力。
+
+例如，一个金融智能投顾系统可以按照既定流程完成客户需求识别、服务类型判断、专业分析和报告生成。系统首先需要根据客户需求选择相应的业务分支，不同分支可能对应不同的分析流程；在某些复杂分析环节，还可以引入 agent，自主选择和调用专业工具完成具体任务。
+
+这就引出了一个新的问题：如何将提示词模板、大语言模型、输出解析器、任务路由以及 agent 等不同组件组织起来，使它们按照业务需求协同工作，形成一个完整、可控且具有一定灵活性的金融业务流程？
+
+本章学习的链（chain），就是将多个处理组件连接起来，让前一步的输出成为后一步的输入。第二章已经使用 LangChain Expression Language（LCEL），通过管道操作符 ``\texttt{|}'' 连接提示词模板、模型和输出解析器。
+本章将在此基础上，进一步连接普通函数和模型调用，并学习如何在传递数据时保留客户请求与中间结果。当不同请求需要交给不同组件处理时，还需要引入路由（routing）。这里的路由包括两个环节：先判断请求属于哪一类，再根据分类结果选择预先定义的处理路径。例如，财报与估值问题交给基本面分析链，组合权重问题则交给第四章已有的工具 agent。其中，分类可以由模型完成，但有哪些类别、每个类别对应哪个组件，仍由程序明确规定。
+
+通过本章学习，我们将从上一章关注单个 agent 如何自主执行任务，进一步转向完整金融应用的工作流设计与编排。
+}
+%\section{从 agent 到线性工作流}
+%\label{sec:week05-linear-chain}
+%{\color{red}@这里是否要提纲挈领的介绍固定的可控工作流的顶层设计？以``非他不可''的适用场景引出？@}前几章已经使用过 \texttt{model.invoke()} 和 \texttt{agent.invoke()}，但二者接收与返回的数据并不相同。本节先明确这些区别，再从普通函数出发，把输入整理和摘要生成连接起来，观察一条链怎样传递数据。
+
+{
+\section{用 LCEL 连接处理组件}
+\label{sec:week05-linear-chain}
+
+根据客户请求生成分析思路，需要多个处理组件共同完成。
+例如，面对一个基本面分析请求，程序可以先整理客户问题和客户信息，
+再将整理后的内容填入提示词模板，交给模型生成分析步骤与资料需求，
+最后从模型返回的消息中提取回答文本。
+这些步骤按照既定顺序执行，
+前一步的输出成为后一步的输入，由此形成一条线性处理链。
+
+本节使用 LangChain Expression Language（LCEL）
+将这些组件连接起来：
+我们先从普通函数之间的数据传递入手，
+学习 Runnable 接口和管道操作符的使用，
+将请求整理函数、提示词模板、模型和输出解析器连接成
+一条基本面分析链。
+后续将沿用这一构建方式组织其他分析链，
+并通过路由将不同请求交给相应组件处理。
+}
+
+\subsection{将函数封装为 Runnable}
+%LangChain 将可以接收输入并返回结果的组件统一{\color{red}@少了``封装''二字？@}为 \texttt{Runnable} 接口。\texttt{RunnableLambda} 可以包装普通函数，\texttt{.invoke()} 用于调用，竖线操作符（管道符） \texttt{|} 则将前一步的输出传给后一步。下面先不调用模型，以便直接观察数据的变化。
+{
+第二章已经介绍了如何使用 LCEL 将提示词模板、模型和输出解析器连接起来，这里先简单回顾这一写法，再介绍如何把我们自己编写的 Python 函数加入到处理链中。
+
+\begin{lstlisting}[caption={回顾第二章的组件连接方式},label={lst:week05-review-lcel}]
+chain = prompt | model | parser
+result = chain.invoke({"user_input": user_input})
+\end{lstlisting}
+
+这条链以第二章的画像解析器结尾，因此 \texttt{result} 是一个 \texttt{ClientRequest} 实例，可以通过 \texttt{result.name} 读取姓名。链的返回类型取决于最后一个组件。虽然它们的功能不同，但都可以通过 \texttt{.invoke()} 方法调用，也可以使用管道操作符 \texttt{|} 连接起来，这是因为它们都遵循 LangChain 定义的 Runnable 接口。
+
+简单来说，Runnable 为不同组件提供了统一的调用方式：每个组件接收输入、完成自己的处理任务，再将结果输出。通过管道操作符，我们可以把前一个组件的输出传给后一个组件，从而将多个处理步骤连接成一条完整的工作流。
+
+那么，我们自己编写的 Python 函数能否加入这样的工作流呢？答案是可以的。普通 Python 函数通常通过函数名直接调用，而 LangChain 提供的 \texttt{RunnableLambda} 可以将其包装成 Runnable 组件。包装之后，函数就可以使用 \texttt{.invoke()} 调用，也可以通过 \texttt{|} 与其他组件连接。
+下面先定义一个请求整理函数，并以其为例，介绍如何使用 \texttt{RunnableLambda}，并观察包装后函数的输入与输出。{\color{red}@代码段的缩进和对齐好像出了点问题？后面都出现了这个问题，正文中的代码段格式要重新调整。@}
+}
+%
+%本章沿用前几章的模型配置及第四章的 \texttt{chat\_v3}。配套 Notebook 的准备部分重列了这些定义，并附带相同的真实日线快照，可独立运行。依赖安装完成后重启内核，按单元顺序运行即可。
+
+%假设林怡在后续交流中明确补充：本次风险偏好为稳健，可用服务预算为40积分。下面只列出本章需要的画像字段，沿用第二章的字段名。\texttt{risk\_preference} 表示客户已经确认的风险偏好，不是本章重新测评的结果；\texttt{service\_budget} 表示这次服务可用的教学积分。整理函数只读取字段，不从一句话中猜测客户画像。
+
+%{
+%\color{blue}
+%本章沿用林怡案例，将客户信息作为已知输入提供给工作流。
+%本次示例中，林怡的风险偏好为稳健，
+%可用的教学服务预算为40积分。
+%下面使用字典保存这些信息，字段名沿用第二章的约定：
+%\texttt{risk\_preference} 表示风险偏好，
+%\texttt{service\_budget} 表示本次服务可用的教学积分。
+%调用工作流时，将客户问题、客户信息和会话标识一起传入。
+%请求整理函数从这些输入中读取所需字段，
+%整理为后续组件使用的字典。
+%}
+
+\begin{lstlisting}[caption={安装本章依赖},label={lst:week05-install}]
+%pip install "langchain>=1,<2" langgraph langchain-openai python-dotenv pydantic numpy pandas scipy baostock arch
+\end{lstlisting}
+
+\begin{lstlisting}[caption={定义请求整理函数},label={lst:week05-normalize-request}]
+import math
+
+lin_yi_profile = {
+    "name": "林怡",
+    "risk_preference": "medium_low",
+    "service_budget": 40
+}
+
+sample = {
+    "user_input": "请说明如何分析一家公司的盈利能力与估值。",
+    "profile": lin_yi_profile,
+    "thread_id": "linyi_v4"
+}
+
+def normalize_request(data: dict) -> dict:
+    query = data["user_input"].strip()
+    if not query:
+        raise ValueError("请提供本次分析请求")
+
+    profile = data["profile"]
+    budget = profile["service_budget"]
+    if (
+        not isinstance(budget, (int, float))
+        or not math.isfinite(budget)
+        or budget < 0
+    ):
+        raise ValueError("请先明确非负、有限的服务积分预算")
+
+    return {
+        "query": query,
+        "name": profile["name"],
+        "risk_preference": profile["risk_preference"],
+        "service_budget": budget,
+        "thread_id": data["thread_id"]
+    }
+
+print(normalize_request(sample))
+\end{lstlisting}
+
+函数首先去除问题首尾的空白字符，并检查问题是否为空；
+随后检查服务预算是否为非负、有限的数值，
+最后返回整理后的字典。
+其中，\texttt{query} 保存整理后的问题，
+姓名、风险偏好和预算从原来的 \texttt{profile} 字典中取出，
+与会话标识一起放在同一层，便于后续组件按字段名读取。
+这里的预算检查只判断数值是否有效，
+是否足以支付选定服务的积分，将在生成服务方案后判断。
+这个函数只整理调用方已经提供的信息，
+不调用模型，也不重新提取客户画像。为了将这个普通函数接入 LCEL 链，
+可使用 \texttt{RunnableLambda} 进行封装:
+
+\begin{lstlisting}[caption={将请求整理函数封装为 Runnable},label={lst:week05-runnable-chain}]
+from langchain_core.runnables import RunnableLambda
+
+normalize = RunnableLambda(normalize_request)
+
+ctx = normalize.invoke(sample)
+print(ctx)
+\end{lstlisting}
+
+这里，\texttt{normalize\_request} 是执行整理工作的函数，
+\texttt{normalize} 则是封装后的 Runnable 组件。
+调用 \texttt{normalize.invoke(sample)} 时，
+组件会将 \texttt{sample} 交给原函数处理，
+并返回同样的整理结果。
+封装并没有改变原函数的数据整理逻辑，
+而是使它能够采用统一的调用和连接方式，
+作为分析链中的一个步骤。
+下一小节将通过管道操作符 \texttt{|}，
+把它的输出交给提示词模板，
+继续连接模型和输出解析器。
+
+\subsection{连接提示词、模型与输出解析器}
+
+上一小节已经将客户问题和客户信息整理为一个字典，
+并将请求整理函数封装为 \texttt{normalize} 组件。
+接下来，我们连接提示词模板、模型和输出解析器，
+根据整理后的信息生成基本面分析思路。
+
+本章的基本面分析链先提供分析步骤与资料需求。
+例如，客户希望了解一家公司的盈利能力与估值，
+模型可以说明应当查看哪些财务指标、
+如何比较不同期间的变化，以及还需要哪些资料。
+由于当前尚未接入财报材料或检索工具，
+回答不能声称已经查阅财报，也不能编造具体财务数据，
+因此提示词将任务限定为提供分析思路。
+第六章将在这一服务分支中引入检索增强生成（RAG），
+先检索相关文档片段，再依据材料生成回答并提供引用。
+届时，需要相应调整提示词，并增加检索与证据处理步骤，
+使基本面分析从提供方法指导，
+进一步发展为基于文档证据的分析。{\color{red}@那么引入RAG后，就应该``彻底改造并替换''原有的基本面分析链，不然后面两者并存，造成后续章节很大的阅读障碍？这里的fundamental chain只是过渡角色。@}
+
+\begin{lstlisting}[caption={构建基本面分析链},label={lst:week05-fundamental-chain}]
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+
+fundamental_prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "你是教学投资顾问，负责提供基本面分析思路。"
+        "请根据客户问题，列出简短的分析步骤和所需资料。"
+        "客户风险偏好仅作为解释时的背景信息。"
+        "当前没有提供财报材料，也没有接入检索或计算工具，"
+        "不要编造财务数据，不要声称已查阅资料或完成计算。"
+    ),
+    (
+        "human",
+        "客户：{name}\n"
+        "风险偏好：{risk_preference}\n"
+        "本次请求：{query}"
+    )
+])
+
+fundamental_chain = (
+    fundamental_prompt
+    | model
+    | StrOutputParser()
+)
+\end{lstlisting}
+
+这里沿用准备单元中已经初始化的 \texttt{model}。
+提示词模板、模型和输出解析器都支持 Runnable 接口，
+因此可以通过管道操作符 \texttt{|} 连接。
+其中，提示词模板读取输入字典中的
+\texttt{name}、\texttt{risk\_preference} 和 \texttt{query}，
+生成交给模型的提示内容；
+模型返回回答消息；
+\texttt{StrOutputParser} 再从消息中提取文本，
+作为这条分析链的最终输出。
+
+定义 \texttt{fundamental\_chain} 时，
+只是建立组件之间的连接关系，还没有请求模型。
+下面将请求整理组件连接在它的前面，
+再通过 \texttt{.invoke()} 执行完整过程。
+
+\begin{lstlisting}[caption={连接请求整理与基本面分析},label={lst:week05-llm-chain}]
+report = (normalize | fundamental_chain).invoke(sample)
+print(report)
+\end{lstlisting}
+
+调用时，\texttt{sample} 首先进入 \texttt{normalize}，
+得到包含客户问题、姓名、风险偏好、服务预算和会话标识的字典。
+这个字典随后进入 \texttt{fundamental\_chain}，
+依次完成提示词填充、模型调用和文本提取。
+整条链的数据流为：
+原始输入字典 $\to$ 整理后的字典
+$\to$ 提示内容 $\to$ 模型消息 $\to$ 回答字符串。
+
+运行后，应检查回答是否围绕客户问题给出了分析步骤和资料需求，
+以及是否出现了输入中没有提供的具体财务数据。
+模型回答的措辞可能变化，
+但应遵守提示词规定的任务范围。
+文本解析器只负责取得回答文本，
+回答内容是否合理，仍需要结合客户问题检查。
+
+%\section{在处理步骤之间传递数据}
+%\label{sec:week05-context}
+%上一节最终只返回摘要字符串，但后续路由和预算判断还需要原始请求、客户姓名和积分预算。若每一步都丢掉原有字段，下游就需要重新整理信息。本节使用一个字典携带这些字段，并在处理过程中逐步补充结果。
+%
+%\subsection{assign 怎样合并字段}
+%\texttt{RunnablePassthrough.assign()} 接收字典，将新计算的字段合并回输入，同时保留其他字段\parencite{lc2026assign05}。下面沿用已经定义的模板摘要，在原字典中增加 \texttt{summary}。
+%
+%\begin{lstlisting}[caption={保留原字段并增加摘要},label={lst:week05-passthrough}]
+%from langchain_core.runnables import RunnablePassthrough
+%
+%context_chain = normalize | RunnablePassthrough.assign(
+%    summary=summary_step
+%)
+%context = context_chain.invoke(sample)
+%print(list(context))
+%print(context["query"])
+%print(context["summary"])
+%\end{lstlisting}
+%
+%输出字典现在同时含有 \texttt{query}、\texttt{name}、\texttt{risk\_preference}、\texttt{service\_budget}、\texttt{thread\_id} 和 \texttt{summary}。需要注意，\texttt{assign} 会保留其他字段，但如果新字段与已有字段同名，新值会覆盖旧值。因此，命名时要区分原始信息和模型生成的信息。
+%
+%这里的字典只在当前工作流中传递，不等于第三章保存的会话记忆。字典记录本次流程用到的字段；检查点保存某个 \texttt{thread\_id} 下的消息历史。增加一个 \texttt{summary} 字段，并不会自动把它写入 agent 的历史{\color{red}@能再稍微详细说明，突然说这个不会自动写入agent历史是不是有点跳？@}。
+%
+%\subsection{依赖前一步结果时分两次添加}
+%如果需要在摘要后补充一段分析准备说明，就应再增加一个步骤。下面让模型根据已知风险偏好与摘要，说明还需确认哪些信息。它不重新判定客户风险等级，也不输出没有计算依据的权重。
+%
+%\begin{lstlisting}[caption={根据摘要补充分析准备说明},label={lst:week05-risk-summary}]
+%preparation_prompt = ChatPromptTemplate.from_messages([
+%    ("system", "根据已知信息，用两句话说明分析前还需确认什么。"
+%     "不重新测评风险等级，不编造收益或权重。"),
+%    ("human", "已确认风险偏好：{risk_preference}\n请求摘要：{summary}")
+%])
+%preparation_chain = preparation_prompt | model | StrOutputParser()
+%review_chain = context_chain | RunnablePassthrough.assign(
+%    preparation=preparation_chain
+%)
+%review = review_chain.invoke(sample)
+%print(review["summary"])
+%print(review["preparation"])
+%\end{lstlisting}
+%
+%这里先添加 \texttt{summary}，再添加读取它的 \texttt{preparation}。同一次 \texttt{assign} 内的各项计算读取的是该步骤收到的输入，不能依赖同一次调用中另一个刚生成的字段。遇到这种前后依赖，顺序连接两个 \texttt{assign} 即可{\color{red}@这个解释不够，还是不清楚，什么叫同一次 assign？什么叫不能依赖同一次调用中的另一个刚生成的字段？什么叫遇到这种依赖，顺序连接两个assign?@}。
+%
+%这段示例说明如何积累中间结果。最终的 v4 只保留服务流程需要的字段，不强制每次都调用模型生成摘要和准备说明，以免为了展示链而增加无必要的模型请求。{\color{red}@这句话说法符合后面实际吗？@}
+
+\section{根据请求选择分析路径}
+\label{sec:week05-router}
+%有了共同的输入结构，接下来需要决定请求交给哪个处理步骤。客户问财报、组合权重或公告时{\color{red}@这里随意了，组合权重和公告为什么纠缠在一起？财报和公告不是更像一类东西？@}，所需的信息和方法不同。路由器（Router）先识别请求类型，再由程序选择目标链；分类与执行由此成为两个可以分别观察的环节。{\color{red}@可以考虑这章的主题是增加工作流的可控性？？？当然是简单的线性工作流，复杂的更具弹性的工作流到graph再讲。@}
+{上一节以基本面分析为例，演示了如何连接请求整理、提示词、模型和解析器。
+	随着系统提供的服务增加，还需要根据客户请求选择相应的处理组件。
+	例如，财报与公告解读请求可以交给基本面分析链，
+	组合权重计算请求则交给第四章已有的量化 agent。
+	
+	第四章使用 \texttt{create\_agent}，
+	由模型根据具体任务选择和调用工具。
+	本节在这些分析组件之前增加一层服务路由：
+	先判断客户需要哪类服务，再将请求交给对应组件。
+	其中，模型负责理解请求并返回分类结果，
+	程序则预先规定允许的服务类别，以及各类别对应的处理组件。
+	量化 agent 被选中后，仍按原有方式决定是否调用工具、调用哪些工具。
+	
+	这种组织方式使服务选择成为一个可以单独观察和检查的步骤。
+	分类结果可以保存在请求字典中，
+	用于后续的方案生成，并在预算允许且客户同意后执行相应分析。
+	因此，本节所强调的可控性，
+	体现在服务范围、分发关系和执行条件由程序明确规定；
+	模型给出的分类是否符合客户原意，仍需要检查。
+	下面依次介绍请求类别的定义、分类结果的生成，
+	以及请求向各处理组件的分发。}
+
+%\subsection{先约定分类结果}
+%{\color{red}@是想说我们要让选择什么路径变得可控，不想交给create agent？@}本章保留五类路径，见表\ref{tab:week05-route-types}。分类依据是客户本次请求的内容，客户画像用于辅助理解，不应替代明确的资产、区间与约束。分类结果只说明应该去哪里处理，不表示已经取得数据或完成分析。
+%
+%\begin{table}[htbp]
+%\centering
+%\caption{本章使用的分析路径与教学积分}
+%\label{tab:week05-route-types}
+%\begin{tabular}{llll}
+%\toprule
+%路径 & 处理方向 & 请求示例 & 积分\\
+%\midrule
+%\texttt{fundamental} & 基本面 & 如何阅读财报与估值 & 10\\
+%\texttt{quantitative} & 量化计算 & 计算最小方差权重 & 30\\
+%\texttt{news} & 新闻与公告 & 如何分析公告影响 & 10\\
+%\texttt{balanced} & 综合思路 & 兼顾财报与组合风险{\color{red}@组合风险是？@} & 40\\
+%\texttt{clarify} & 澄清需求 & 你好，帮我看看 & 0\\
+%\bottomrule
+%\end{tabular}
+%\end{table}
+%
+%基本面、新闻和综合路径在本章提供分析思路或提出资料需求，不接入新的财报库和新闻源{\color{red}@是想说没有使用RAG或MCP？@}；量化路径复用第四章的工具 agent。表中的积分仅用于练习选择与预算比较，不表示这些能力实际按表收费。
+%
+%\begin{lstlisting}[caption={定义路由结果与服务菜单},label={lst:week05-route-schema}]
+%from typing import Literal
+%from pydantic import BaseModel, Field
+%
+%class RouteResult(BaseModel):
+%    route: Literal["fundamental", "quantitative", "news", "balanced", "clarify"]
+%    reason: str = Field(description="用一句话说明分类依据")
+%
+%SERVICE_MENU = {
+%    "fundamental": {"name": "基本面分析思路", "fee": 10},
+%    "quantitative": {"name": "量化分析与计算", "fee": 30},
+%    "news": {"name": "新闻与公告分析思路", "fee": 10},
+%    "balanced": {"name": "综合分析思路", "fee": 40},
+%    "clarify": {"name": "澄清需求", "fee": 0}
+%}
+%\end{lstlisting}
+%
+%这里只要求模型给出路径和理由，不额外要求一个看似精确的置信度。模型自报的置信度没有经过校准，不能直接当作分类正确的概率。类别不明确时，让模型选择 \texttt{clarify}，比强行选择某项分析更容易解释。
+{\subsection{定义请求类别}
+	
+	本章提供基本面解读和量化分析两类服务，
+	并为需求不明确的请求保留澄清出口，
+	分类依据是客户本次要求完成的任务。
+	
+	基本面解读包括财报、估值、行业情况和公告事件的解释，
+	本章先提供分析步骤与资料需求，
+	第六章再接入文档检索，依据材料回答。
+	量化分析包括组合收益、风险与配置方法的解释，
+	以及利用已有行情和工具进行计算，
+	概念问题可以直接解释，需要计算时再由量化 agent 调用工具。
+	
+	需求无法确定或超出当前服务范围时，进入澄清出口。
+	本阶段一次请求只选择一类分析服务；
+	如果客户明确同时要求基本面解读和量化分析，
+	先请其选择本次优先处理的任务。
+	
+	\begin{lstlisting}[caption={定义请求分类结果},label={lst:week05-route-schema}]
+from typing import Literal
+from pydantic import BaseModel, Field
+
+class RouteResult(BaseModel):
+    route: Literal["fundamental", "quantitative", "clarify"]
+    reason: str = Field(description="用一句话说明分类依据")
+	\end{lstlisting}
+	
+	\texttt{RouteResult} 保存处理类别和分类理由。
+	它只说明请求应交给谁处理，不表示已经开展分析。
+	如果请求类型明确，但尚缺少计算所需的资产、日期或约束，
+	仍可进入量化路径，由已有 agent 继续确认参数。}
+
+%\subsection{让模型完成语义分类}
+%关键词可以处理简单请求，但``怎样让配置更分散''与``计算组合权重''可能表达相近的意图。下面使用第二章已经介绍过的结构化输出，让模型返回 \texttt{RouteResult}。所用模型服务需要支持工具调用形式的结构化输出{\color{red}@这句话不通顺，意思不明？@}。
+%
+%\begin{lstlisting}[caption={结构化路由分类器},label={lst:week05-router}]
+%router_prompt = ChatPromptTemplate.from_messages([
+%    ("system", """只对本次请求分类，不执行分析。
+%fundamental：财报、估值、盈利与行业等基本面问题。
+%quantitative：收益、波动率、权重、约束与组合优化。
+%news：新闻、公告及其可能影响。
+%balanced：明确同时要求多个分析维度。
+%clarify：没有明确分析需求，或仅靠本次输入无法理解。
+%不要因为画像里提到风险，就把所有请求归为quantitative。"""),
+%    ("human", "客户：{name}\n风险偏好：{risk_preference}\n本次请求：{query}")
+%])
+%router_chain = router_prompt | model.with_structured_output(
+%    RouteResult, method="function_calling"
+%)
+%route_context = normalize | RunnablePassthrough.assign(route=router_chain)
+%\end{lstlisting}
+%
+%调用 \texttt{route\_context} 后，\texttt{ctx["route"]}{\color{red}@ctx这里突然出现没交代？@} 是一个 Pydantic 对象，路径名称通过 \texttt{ctx["route"].route} 读取。结构化输出约束字段与类别，但不能保证语义判断正确。后续既要查看类别，也要阅读理由是否对应客户原话。
+%
+%{\color{red}@比较有价值的comments: 这里虽然使用大模型进行动态分类，但动态分类不等于 Agent 的自主工具调度。Router 只负责判断本次请求应该进入哪个预先定义的业务分支。真正的分支执行逻辑，仍由开发者设计。route\_context 本身目前只完成了分类和信息补充，尚未真正实现分支路由。只有后续接入 dispatch 或 RunnableBranch 等组件，才构成完整的路由工作流。LCEL 负责组织整体工作流，Router 负责选择业务分支，Agent 可以在特定分支内部自主选择和调用工具。@}
+%
+%\subsection{分发到目标链，并复用已有 agent}
+%分类完成后，\texttt{RunnableBranch} 按顺序检查条件，执行第一个满足条件的目标；若均不满足，则执行最后的默认分支\parencite{lc2026branch05}。先定义各条目标链，再将它们连接到分支组件。
+%
+%\begin{lstlisting}[caption={定义分析链与量化 agent 的适配步骤},label={lst:week05-targets}]
+%def make_analysis_chain(focus: str):
+%    prompt = ChatPromptTemplate.from_messages([
+%        ("system", "你是教学投资顾问。当前方向：" + focus +
+%         "。只提供简短的分析步骤，并说明需要哪些资料。"
+%         "本步骤没有财报、新闻检索或计算工具。"
+%         "不编造最新数据，不声称已检索、已计算或生成完整报告。"),
+%        ("human", "客户：{name}\n风险偏好：{risk_preference}\n请求：{query}")
+%    ])
+%    return prompt | model | StrOutputParser()
+%
+%fundamental_chain = make_analysis_chain("基本面")
+%news_chain = make_analysis_chain("新闻与公告")
+%balanced_chain = make_analysis_chain("综合分析思路")
+%
+%def run_quantitative(ctx: dict) -> str:
+%    # chat_v3内部仍由create_agent管理记忆与工具调用。
+%    return chat_v3(ctx["thread_id"], ctx["query"])
+%
+%quantitative_chain = RunnableLambda(run_quantitative)
+%clarify_chain = RunnableLambda(
+%    lambda ctx: "请说明希望分析财报、组合风险还是新闻公告，并提供具体对象。"
+%)
+%\end{lstlisting}
+%
+%\texttt{run\_quantitative} 只做接口转换：从当前字典中取出会话标识和请求，再调用已有的 \texttt{chat\_v3}，返回回答文本。第四章的行情、经典优化和 DCC-GARCH 工具没有被重新实现。请求缺少资产或约束时，仍由原来的对话入口追问。
+%
+%这也说明为什么 chain 与 agent 可以同时出现：分支之前的顺序由程序规定，量化分支内部的工具选择则仍交给 agent。基本面与新闻路径使用单次模型链，不自动取得量化 agent 的历史；本章没有把所有分支统一成一个多轮会话系统。若要接续量化对话，可以沿用同一个会话标识调用 \texttt{chat\_v3}。
+%
+%\begin{lstlisting}[caption={按路由结果选择处理路径},label={lst:week05-branch}]
+%from langchain_core.runnables import RunnableBranch
+%
+%branch = RunnableBranch(
+%    (lambda ctx: ctx["route"].route == "fundamental", fundamental_chain),
+%    (lambda ctx: ctx["route"].route == "quantitative", quantitative_chain),
+%    (lambda ctx: ctx["route"].route == "news", news_chain),
+%    (lambda ctx: ctx["route"].route == "balanced", balanced_chain),
+%    clarify_chain
+%)
+%\end{lstlisting}
+%
+%这里先定义分发关系，不立即将 \texttt{route\_context | branch} 作为对外入口，因为直接调用它会跳过林怡要求的方案展示与确认。下一节将把两个阶段分开：第一次调用只产生方案，客户同意后才调用目标链。
+%
+%综合路径{\color{red}@没有哪里定义过综合路径吧？是指balanced？为什么特别介绍这个？@}当前只提供如何组合不同分析维度的思路，不自动依次执行所有分支；新闻路径{\color{red}@为什么只特别说明这两个路径？@}也不能回答尚未检索到的``最新公告''内容。路由选择的是处理方向，实际能完成什么仍取决于目标链已有的能力。
+\subsection{生成分类结果}
+
+下面沿用第二章的结构化输出方法，
+让模型根据客户问题返回 \texttt{RouteResult}。
+提示词明确各类任务的边界，
+尤其区分依据材料解释风险与使用行情计算风险。
+
+\begin{lstlisting}[caption={构建请求分类链},label={lst:week05-router}]
+router_prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """只对客户本次请求分类，不执行分析。
+fundamental：解读财报、估值、行业或公告事件，
+以及依据文档材料解释相关问题。
+quantitative：解释组合收益、风险与配置方法，
+或利用行情计算组合指标、优化权重。
+clarify：需求不明确、超出上述范围，
+或明确同时要求两类服务，需要先选择本次任务。
+
+分类规则：
+1. 依据材料总结或解释风险，归为fundamental。
+2. 利用行情计算风险指标或组合权重，归为quantitative。
+3. 不要只看到“风险”就选择quantitative。
+4. 量化任务明确但计算参数不完整，仍归为quantitative。
+5. 客户风险偏好仅作为背景，不能代替本次任务。
+返回类别，并用一句话说明理由。"""
+    ),
+    (
+        "human",
+        "客户：{name}\n"
+        "风险偏好：{risk_preference}\n"
+        "本次请求：{query}"
+    )
+])
+
+router_chain = router_prompt | model.with_structured_output(
+    RouteResult, method="function_calling"
+)
+
+classification = router_chain.invoke(ctx)
+print(classification.route)
+print(classification.reason)
+\end{lstlisting}
+
+这里需要模型服务支持前文使用的结构化输出方式。
+这里沿用请求整理示例得到的字典 \texttt{ctx}。分类链读取其中的客户问题、姓名和风险偏好，
+返回一个 \texttt{RouteResult} 实例。运行示例后，可以分别查看它的类别和理由。
+结构化输出可以约束类别和字段形式，
+分类是否符合客户原意，仍需对照问题检查。
+当前示例询问盈利能力与估值，预期类别为
+\texttt{fundamental}。
+
+\subsection{分发到对应处理组件}
+
+分类完成后，需要建立类别与处理组件的对应关系。
+基本面路径直接使用 5.1 节定义的
+\texttt{fundamental\_chain}；
+量化路径调用第四章的 \texttt{chat\_v3}；
+澄清出口则返回提示，请客户明确本次任务。
+
+\begin{lstlisting}[caption={准备量化与澄清组件},label={lst:week05-targets}]
+def run_quantitative(ctx: dict) -> str:
+    return chat_v3(ctx["thread_id"], ctx["query"])
+
+quantitative_chain = RunnableLambda(run_quantitative)
+
+clarify_chain = RunnableLambda(
+    lambda ctx: (
+        "本次可选择基本面解读或量化分析。"
+        "请说明希望处理的对象和问题；"
+        "若两类都需要，请先选择本次优先处理的一类。"
+    )
+)
+\end{lstlisting}
+
+\texttt{run\_quantitative} 从字典中取出会话标识和客户问题，
+转换为 \texttt{chat\_v3} 所需的两个参数。
+量化 agent 的工具和会话记忆继续使用第四章的实现。
+因此，基本面链与量化组件虽然内部实现不同，
+对外都可以接收整理后的字典，并返回回答文本。
+
+在完整流程中，程序会把分类结果保存在请求字典的 \texttt{classification} 字段中。下面使用 \texttt{RunnableBranch} 读取其中的类别并选择组件。
+它按顺序检查条件，执行第一个满足条件的分支；
+最后一个组件作为默认出口\parencite{lc2026branch05}。
+
+\begin{lstlisting}[caption={根据分类结果分发请求},label={lst:week05-branch}]
+from langchain_core.runnables import RunnableBranch
+
+branch = RunnableBranch(
+    (
+        lambda ctx: ctx["classification"].route == "fundamental",
+        fundamental_chain
+    ),
+    (
+        lambda ctx: ctx["classification"].route == "quantitative",
+        quantitative_chain
+    ),
+    clarify_chain
+)
+\end{lstlisting}
+
+调用 \texttt{branch.invoke(ctx)} 时，
+程序根据已有分类结果选择组件，
+并将整个 \texttt{ctx} 字典交给该组件。
+分类链负责判断服务类别，分发组件负责选择处理路径，
+量化 agent 则在被选中后，根据任务决定是否调用工具。
+
+这里先定义分发关系。
+下一节将加入服务方案、预算检查和客户确认，
+在满足执行条件后再调用选定组件。
+
+%\section{失败处理与方案确认}
+%\label{sec:week05-v4}
+%前三节已经具备输入整理、信息传递和路径选择。本节将这些组件组织成完整入口，并处理两类常见情况：选定方案暂时不能执行，或执行时发生异常。流程应明确告诉客户当前停在哪里，以及是否已经开始分析。
+%
+%\subsection{失败时返回明确说明}
+%API 超时、输入缺失和约束不可行需要不同处理。短暂网络错误可以在检查服务状态后重试；缺少参数应补充信息；约束不可行则应让客户调整要求。不能把所有错误都交给模型生成一份看似正常的报告。
+%
+%本章使用 \texttt{with\_fallbacks()}：当目标链抛出异常时，执行一个本地备用步骤，返回固定结构的失败说明。它不再调用另一个模型，也不生成替代权重。这样即使模型服务不可用，程序仍能说明本次分析未完成。
+%
+%\begin{lstlisting}[caption={为执行分支增加异常备用结果},label={lst:week05-fallback}]
+%def pack_report(text: str) -> dict:
+%    return {"report": text, "fallback_used": False}
+%
+%def fallback_handler(ctx: dict) -> dict:
+%    return {
+%        "report": "本次分析未完成。请检查模型服务、输入资料与计算约束后再试。",
+%        "fallback_used": True
+%    }
+%
+%safe_branch = (branch | RunnableLambda(pack_report)).with_fallbacks([
+%    RunnableLambda(fallback_handler)
+%])
+%\end{lstlisting}
+%
+%\texttt{fallback\_used} 是程序返回的布尔字段，不通过搜索报告中的某个词来判断。这个机制处理的是抛出的异常；如果工具正常返回 \texttt{success=False}，则需要由调用方读取业务失败信息，不能据此宣称计算成功。当前 \texttt{chat\_v3} 返回的是最终回答文本，因此 \texttt{fallback\_used=False} 只表示未进入这个异常备用步骤，不保证 agent 内部的每个工具都成功。仍应按照第四章的方法核对工具消息。
+%
+%\subsection{预算允许与客户同意是两件事}
+%林怡要求先看服务内容和积分，再决定是否继续。预算检查只能判断积分够不够，不能代替她作出选择。下面的 \texttt{ServicePlan} 保存选定路径、积分和确认状态，初始状态始终为 \texttt{pending}。
+%
+%\begin{lstlisting}[caption={创建待确认的服务方案},label={lst:week05-service-plan}]
+%class ServicePlan(BaseModel):
+%    route: str
+%    name: str
+%    total_fee: int
+%    confirmed_service_plan: Literal["pending", "approved", "rejected"] = "pending"
+%
+%def build_service_plan(ctx: dict) -> ServicePlan:
+%    route = ctx["route"].route
+%    service = SERVICE_MENU[route]
+%    return ServicePlan(route=route, name=service["name"],
+%                       total_fee=service["fee"])
+%
+%def invest_advisor_v4(user_input: str, profile: dict,
+%                      thread_id: str = "linyi_v4") -> dict:
+%    ctx = route_context.invoke({
+%        "user_input": user_input, "profile": profile, "thread_id": thread_id
+%    })
+%    ctx["plan"] = build_service_plan(ctx)
+%    return ctx
+%\end{lstlisting}
+%
+%调用 \texttt{invest\_advisor\_v4} 只完成整理、路由和方案生成，不执行目标链。路由本身仍会调用模型，产生模型 API 费用，因此这里的``待确认''专指选定的教学服务步骤。路由调用若失败，当前单元会停止，应先检查服务配置，不能直接默认选择某条分析路径。{\color{red}@这里定义不同的BaseModel(可能有字段重复)有点绕来绕去吗？还是这样写有内在合理逻辑，但没有交代清楚@}
+%
+%\subsection{确认后执行同一份方案}
+%第二个入口接收刚才返回的上下文和客户选择{\color{red}@这个上下文和客户选择的分开可能有背后什么逻辑？@}。这样无须在确认后再次调用模型分类，也就不会出现展示的是一条路径、执行时又变成另一条路径的问题。积分不足时先停止，未同意时也停止。
+%
+%\begin{lstlisting}[caption={依据客户选择执行方案},label={lst:week05-v4-main}]
+%def execute_v4(ctx: dict, approved: bool) -> dict:
+%    plan = ctx["plan"]
+%    if plan.confirmed_service_plan != "pending":
+%        raise ValueError("该方案已处理，请勿重复执行")
+%    if plan.total_fee > ctx["service_budget"]:
+%        plan.confirmed_service_plan = "rejected"
+%        return {"report": "积分预算不足，请调整预算或重新选择服务。",
+%                "fallback_used": False}
+%    if not approved:
+%        plan.confirmed_service_plan = "rejected"
+%        return {"report": "本次方案未获同意，未执行分析。",
+%                "fallback_used": False}
+%    plan.confirmed_service_plan = "approved"
+%    return safe_branch.invoke(ctx)
+%\end{lstlisting}
+%
+%这个实现使用普通的两次函数调用，不需要额外的暂停与恢复框架。第一次返回方案，由 Notebook 展示；读者根据客户选择填写第二次调用的 \texttt{approved}。方案对象随上下文保存在当前内核中，重启后需要重新生成；它不是可持久化的审批系统，也不记录真实扣费。
+%
+%\subsection{运行一次完整的量化请求}
+%下面让林怡明确指定第四章附带的三只股票日线与权重上限。输入没有从她偏好的科技类 ETF 推断资产，而是由客户明确同意使用课程示例。运行准备部分已经复制日线和元数据至当前 Notebook 的 \texttt{data} 目录。
+%
+%\begin{lstlisting}[caption={先展示方案，再根据选择继续},label={lst:week05-v4-demo}]
+%request = (
+%    "请读取data/ashare_daily.csv中贵州茅台、平安银行和招商银行的真实日线，"
+%    "计算经典最小方差权重，单只股票最多60%。无需重新下载，"
+%    "请说明样本区间与局限。"
+%)
+%ctx = invest_advisor_v4(request, lin_yi_profile)
+%print("选择理由：", ctx["route"].reason)
+%print("服务方案：", ctx["plan"].model_dump())
+%print("积分预算：", ctx["service_budget"])
+%
+%# 阅读方案后，根据客户的实际选择填写；默认不执行。
+%customer_approved = False
+%result = execute_v4(ctx, approved=customer_approved)
+%print(result)
+%\end{lstlisting}
+%
+%默认运行时，程序展示方案后返回``未执行分析''。若客户已同意，可重新生成方案，再将 \texttt{customer\_approved} 改为 \texttt{True} 执行。预期路径为 \texttt{quantitative}，所需教学积分为30，预算为40；实际应先阅读本次路由结果。如果模型分类有误，应修改或澄清请求后重新生成方案，不直接继续执行。
+%
+%客户同意且路由正确时，量化分支调用原来的 \texttt{chat\_v3}，由工具完成计算。应查看 \texttt{tool\_agent} 在 \texttt{linyi\_v4} 下的消息，核对文件路径、0.6的权重上限、工具返回值与最终解释。可以继续用同一标识询问``刚才的60\%是什么意思？''，观察原有 agent 如何接续历史；不必为这一追问重新生成服务方案。
+%
+%\subsection{分别检查分类与执行边界}
+%验证流程时，先检查路由，再检查是否执行。下面只运行分类步骤，不触发目标分析，也不重复调用同一个测试请求来重新统计结果。模型的分类并非确定性输出，表中期望值用于对照，不保证每次全部通过。
+%
+%\begin{lstlisting}[caption={逐项观察路由结果},label={lst:week05-v4-test}]
+%test_cases = [
+%    ("请解释财报中的盈利能力和估值。", "fundamental"),
+%    ("请计算最小方差组合的权重。", "quantitative"),
+%    ("请说明如何分析一则公司公告的影响。", "news"),
+%    ("我想同时了解财报分析和组合风险。", "balanced"),
+%    ("你好。", "clarify")
+%]
+%passed = 0
+%for query, expected in test_cases:
+%    observed = route_context.invoke({
+%        "user_input": query, "profile": lin_yi_profile, "thread_id": "route_test"
+%    })["route"]
+%    passed += observed.route == expected
+%    print(query, expected, observed.route, observed.reason)
+%print("本次符合预期：", passed, "/", len(test_cases))
+%\end{lstlisting}
+%
+%执行边界还需要单独观察：把预算降为20时，30积分的量化方案应停止；预算为40但客户不同意时，也应停止；目标链抛出异常时，应返回 \texttt{fallback\_used=True}，并说明本次未完成分析。配套核对脚本使用固定分类结果检查这些程序规则，避免把模型分类波动与执行逻辑错误混在一起。
+%
+%\subsection{智能投资顾问 v4 的能力与局限}
+%v4 在原有工具 agent 外增加了明确的服务流程：整理输入，识别方向，展示方案，检查预算与客户选择，再执行选定路径。\texttt{RunnableLambda} 连接普通函数，\texttt{assign} 补充字段，\texttt{RunnableBranch} 选择路径，异常备用步骤说明分析未完成。阅读时，应能逐项核对每一步的输入、输出及其连接关系。
+%
+%量化工具和会话记忆仍由 \texttt{create\_agent} 管理，其他分支则只提供分析思路与资料需求。模型分类可能出错，异常备用结果也不能代替金融计算。判断系统是否完成任务，仍须把客户原话、路由、方案、工具记录与最终解释放在一起检查。
+\section{构建智能投资顾问 v4}
+\label{sec:week05-v4}
+
+前两节已经完成请求整理、分类和分支连接。
+本节将这些组件组织为智能投资顾问 v4：
+先根据请求生成服务方案，展示服务内容与所需积分，
+再根据预算和客户选择执行相应分析。
+需求尚不明确时，直接返回澄清提示。
+
+\subsection{生成方案与确认执行}
+
+服务方案记录本次选择的处理路径、服务名称和所需积分。
+下面使用固定菜单生成方案，
+其中的积分仅用于演示服务预算检查，
+与投资本金及模型 API 费用分别计算，不涉及实际扣费。
+
+\begin{lstlisting}[caption={定义服务菜单与方案},label={lst:week05-service-plan}]
+SERVICE_MENU = {
+    "fundamental": {"name": "基本面分析思路", "fee": 10},
+    "quantitative": {"name": "量化分析与计算", "fee": 30},
+    "clarify": {"name": "需求澄清", "fee": 0}
+}
+
+class ServicePlan(BaseModel):
+    route: str
+    name: str
+    total_fee: int
+    confirmed_service_plan: Literal[
+        "pending", "approved", "rejected"
+    ] = "pending"
+
+def build_service_plan(ctx: dict) -> ServicePlan:
+    route = ctx["classification"].route
+    service = SERVICE_MENU[route]
+    return ServicePlan(
+        route=route,
+        name=service["name"],
+        total_fee=service["fee"]
+    )
+\end{lstlisting}
+
+分类结果说明请求属于哪一类，
+服务方案则进一步说明本次提供什么服务、需要多少积分。
+下面定义两个入口：
+\texttt{invest\_advisor\_v4} 整理请求并生成方案，
+\texttt{execute\_v4} ``模拟''根据客户选择执行方案。
+两个入口之间传递同一个请求字典，
+因此执行时可以直接使用已经生成的分类结果和方案。
+
+分类链只返回类别和理由，生成方案和执行分析还需要原请求中的预算、问题与会话标识。
+\texttt{RunnablePassthrough.assign} 将整理后的字典交给分类链，
+并把返回的 \texttt{RouteResult} 作为 \texttt{classification} 字段加入字典\parencite{lc2026assign05}。
+这样一次分类就能同时供方案生成和分支选择使用。
+
+\begin{lstlisting}[caption={定义智能投资顾问 v4 的入口},label={lst:week05-v4-main}]
+from langchain_core.runnables import RunnablePassthrough
+
+def invest_advisor_v4(
+    user_input: str,
+    profile: dict,
+    thread_id: str = "linyi_v4"
+) -> dict:
+    request = {
+        "user_input": user_input,
+        "profile": profile,
+        "thread_id": thread_id
+    }
+    ctx = (
+        normalize | RunnablePassthrough.assign(classification=router_chain)
+    ).invoke(request)
+    ctx["plan"] = build_service_plan(ctx)
+    return ctx
+
+def execute_v4(ctx: dict, approved: bool = False) -> dict:
+    plan = ctx["plan"]
+
+    if plan.route == "clarify":
+        return {"report": branch.invoke(ctx)}
+
+    if plan.total_fee > ctx["service_budget"]:
+        plan.confirmed_service_plan = "rejected"
+        return {"report": "积分预算不足，本次未执行分析。"}
+
+    if not approved:
+        plan.confirmed_service_plan = "rejected"
+        return {"report": "本次方案未获同意，未执行分析。"}
+
+    plan.confirmed_service_plan = "approved"
+    return {"report": branch.invoke(ctx)}
+\end{lstlisting}
+
+第一次调用只生成方案，不执行专业分析。
+第二次调用先检查预算与客户选择，
+满足条件后才调用 \texttt{branch}，
+由它将请求交给基本面分析链或量化 agent。
+如果类别为 \texttt{clarify}，
+则直接返回澄清提示，不进入专业分析。
+结果统一保存在返回字典的 \texttt{report} 字段中。
+
+\subsection{运行完整服务流程}
+
+下面继续使用林怡的客户信息和40积分预算，
+请求第四章的量化 agent 在线获取指定区间的历史日线，
+计算经典最小方差组合。
+运行前应完成前文的准备单元，
+配置模型并确保可以连接 BaoStock。客户同意后，量化 agent 先调用行情工具，再将返回的文件路径交给优化工具。
+
+\begin{lstlisting}[caption={展示方案并根据客户选择执行},label={lst:week05-v4-demo}]
+request = (
+    "请从 BaoStock 获取 2023-09-01 至 2025-08-29 的前复权日线，"
+    "股票为 sh.600519、sz.000001、sh.600036。"
+    "计算经典最小方差权重，单只股票最多60%。"
+    "请使用本次下载的文件，并说明样本区间与局限。"
+)
+
+ctx = invest_advisor_v4(request, lin_yi_profile)
+plan = ctx["plan"]
+
+print("分类理由：", ctx["classification"].reason)
+
+if plan.route == "clarify":
+    result = execute_v4(ctx)
+else:
+    print("服务内容：", plan.name)
+    print("所需积分：", plan.total_fee)
+    print("可用预算：", ctx["service_budget"])
+
+    approved = False
+    if plan.total_fee <= ctx["service_budget"]:
+        choice = input("是否执行此方案？请输入“同意”或“取消”：")
+        approved = choice.strip() == "同意"
+
+    result = execute_v4(ctx, approved=approved)
+
+print(result["report"])
+\end{lstlisting}
+
+本例预期进入量化路径，所需积分为30，
+但仍应先阅读实际分类理由和服务方案。
+确认方案符合本意后，输入``同意''，
+程序才会调用已有量化组件。
+基本面请求采用相同的服务流程，
+只是最终执行的组件不同。
+
+至此，智能投资顾问 v4 已经能够整理请求、
+判断服务类别、展示方案，并在预算允许且客户同意后执行分析。
+其中，基本面路径提供分析思路与资料需求，
+量化路径继续使用第四章的工具与会话能力。
+第六章将在基本面路径中接入文档检索，
+使分析进一步具备可以核对的材料依据。{\color{red}@消失的第四节是什么？同时失去了章小结？在有明确的删除理由情况下，3小节也可，但最好有个章后总结？@}

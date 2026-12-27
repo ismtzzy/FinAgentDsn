@@ -1,0 +1,364 @@
+% !TeX root = standalone.tex
+\chapter{多智能体：专业分工与协同分析}
+\label{chap:week10}
+
+第五章引入了需求澄清（\texttt{clarify}）：客户的任务不明确，或同时要求两类服务时，系统提示客户说明本次优先处理的任务。第七章在统一的执行节点内处理这一分类，第八章将它显式注册为图节点，第九章沿用这条路径。如果林怡同时要求解读贵州茅台年报并计算三只股票的组合权重，v7 会给出需求澄清提示，随即结束本次服务。林怡若选定一项，需要重新发起请求。
+
+本章增加复合方案（\texttt{combined}）。系统把林怡的请求拆成两个可以独立执行的子任务，在确认前分别展示工作内容和合计费用。她同意后，基本面分析链依据模拟年报摘要生成带来源的解读，量化 Agent 下载指定期间的日线并计算权重，最后汇总两部分回答。
+
+多智能体架构关注的正是专业分工与协作：
+各个角色承担什么任务，能够使用哪些信息和能力，
+以及任务和结果如何交接\parencite{lc2026multi10}。
+本章通过已有基本面分析链与量化 Agent 的协同，
+学习这一架构中的任务分配、上下文安排和结果汇总，
+形成智能投资顾问 v8。
+
+\section{明确专业分工与协作关系}
+\label{sec:week10-design}
+
+面对复合请求，首先要确定每部分工作由谁完成，
+再考虑怎样把已有组件连接起来。
+本节区分专业角色与组件实现，说明本章的分工和信息传递方式。
+
+\subsection{专业角色与组件实现}
+
+专业角色描述组件承担的任务。
+基本面分析负责依据财报、公告与行业材料组织解释；
+量化分析负责使用行情与计算工具回答数值问题。
+角色确定后，可以根据任务特点选择具体实现。
+
+第六章的 \texttt{fundamental\_chain} 按照既定顺序完成检索与生成，
+适合承担本章的基本面分析任务。
+第四章的量化 Agent 则根据问题选择工具，并结合工具结果继续处理。
+两者都使用了大模型与外部能力。
+前者的检索与生成顺序由程序安排，
+后者根据任务选择工具\parencite{lg2026workflow10}。
+
+链和 Agent 可以在同一系统中协作。
+本章复用已有组件，由 LangGraph 组织任务分发与状态更新。
+各组件的职责、输入输出和调用顺序，
+共同决定了系统怎样完成复合任务。
+
+\subsection{本章的任务分工}
+
+本章设置基本面分析与量化分析两类专业任务。
+基本面分析链接收材料解读问题，返回报告与引用；
+量化组件接收计算问题，通过已有 Agent 使用行情与优化工具。
+分类节点拆分请求，方案节点计算费用，条件边决定下一步，汇总节点将专业结果整理为一份回答。
+表\ref{tab:week10-roles}列出了各部分的输入与交付。
+
+\begin{table}[htbp]
+\centering\small
+\caption{专业组件与工作流的分工}
+\label{tab:week10-roles}
+\begin{tabular}{p{0.20\linewidth}p{0.31\linewidth}p{0.39\linewidth}}
+\toprule
+组成 & 输入与使用的能力 & 返回或更新的内容\\
+\midrule
+基本面分析链 & 材料解读子任务、文档检索与模型生成 & 分析报告、引用与证据标记\\
+量化分析组件 & 量化子任务、行情与优化工具 & 计算解释，工具记录由已有会话接口读取\\
+协调流程 & 分析问题、分类与服务菜单 & 专业子任务、服务方案、处理顺序与汇总报告\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+每个分析组件只接收已经分配给它的子任务。
+基本面分析使用与问题相关的材料；
+量化分析使用请求中明确的股票代码、样本区间和计算约束。
+两个组件可以使用同一个模型服务，
+各自收到的内容仍由程序分别传入。
+合理安排这些输入，是专业分工的一部分\parencite{lc2026subagents10}。
+
+\section{复用基本面与量化分析组件}
+\label{sec:week10-components}
+
+前几章已经提供了两类分析能力。
+本节沿用 \texttt{fundamental\_chain} 和 \texttt{quantitative\_chain}，
+调整已有分析节点，使它们接收本次方案中的专业子任务，
+并将结果保存在同一份工作流状态中。
+
+\subsection{调用基本面分析链}
+
+第六章的 \texttt{fundamental\_chain} 接收业务字典，从其中的 \texttt{query} 读取分析问题，
+检索相关片段，再调用模型生成带引用的回答。
+它返回的字典包含 \texttt{report}、\texttt{citations}，
+以及证据不足和来源冲突两个标记。
+这些字段可以直接用于后续汇总与核对。
+
+本章调整已有的 \texttt{fundamental\_node}：
+复制业务字典，将 \texttt{query} 替换为方案中的基本面子任务，再将字典交给 \texttt{fundamental\_chain}，
+再把完整结果放入 \texttt{state.result} 的 \texttt{fundamental} 字段。
+
+\begin{lstlisting}[caption={将基本面子任务交给已有 RAG 链},label={lst:week10-material}]
+def fundamental_node(state: ConversationState, *, fundamental_chain) -> dict:
+    query = state.ctx["plan"].tasks["fundamental"]
+    result = fundamental_chain.invoke({**state.ctx, "query": query})
+    return {
+        "result": {**state.result, "fundamental": result},
+        "path_trace": ["fundamental"],
+    }
+\end{lstlisting}
+
+\texttt{result["fundamental"]} 保留基本面分析的完整输出，
+其中的 \texttt{report} 用于组织回答，
+\texttt{citations} 和证据标记用于检查材料依据。
+字典合并沿用第七章的方法：保留已有结果，再加入本节点的输出。
+
+\subsection{调用量化分析组件}
+
+第五章的 \texttt{quantitative\_chain}
+已经通过 \texttt{chat\_v3} 调用第四章的 \texttt{tool\_agent}。
+本章沿用这条调用路径，将量化子任务放入传给它的 \texttt{query} 字段。
+会话标识仍使用当前任务的 \texttt{thread\_id}。
+
+\begin{lstlisting}[caption={将量化子任务交给已有量化组件},label={lst:week10-quantitative}]
+def quantitative_node(state: ConversationState, *, quantitative_chain) -> dict:
+    ctx = dict(state.ctx)
+    ctx["query"] = ctx["plan"].tasks["quantitative"]
+    return {
+        "result": {
+            **state.result,
+            "quantitative": {"report": quantitative_chain.invoke(ctx)},
+        },
+        "path_trace": ["quantitative"],
+    }
+\end{lstlisting}
+
+两个节点分别读取各自的子任务。
+基本面分析所需的材料问题与量化分析所需的股票代码、样本区间和约束，
+都应在任务拆分时保留下来。
+量化结果加入 \texttt{quantitative} 字段后，
+先前的 \texttt{fundamental} 字段仍保存在状态中。
+
+\section{拆分任务并组织协作}
+\label{sec:week10-coordination}
+
+专业组件准备好后，还需要把客户请求转换为它们能够独立处理的任务。
+本节先扩展分类与服务方案，
+再规定复合任务的执行顺序及结果汇总方式。
+
+\subsection{分类并拆分专业子任务}
+
+本章扩展第五章的分类结果，增加 \texttt{combined} 类别和两个子任务字段。分类节点读取第八章整理好的分析问题，将分类结果写入原有的 \texttt{ctx["classification"]}。同时提出两项明确且可分别执行的服务时归入复合方案；任务仍然不明确时，\texttt{clarify} 提示客户具体说明，然后结束本次调用。
+
+\begin{lstlisting}[caption={分类并拆分专业子任务},label={lst:week10-router}]
+from advisor_lab.ch05_workflow import RouteResult as BaseRouteResult
+
+class RouteResult(BaseRouteResult):
+    route: Literal["fundamental", "quantitative", "combined", "clarify"]
+    fundamental_query: str = ""
+    quantitative_query: str = ""
+
+def build_router_chain(model):
+    router_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                """只规划本次任务，不执行分析。
+    fundamental：财报、估值、行业或公告等材料解读。
+    quantitative：组合方法解释、行情计算或权重优化。
+    combined：明确同时要求上述两类服务，可以拆成两个子任务。
+    clarify：需求不明确、超出范围或无法明确拆分。
+    将基本面子任务写入fundamental_query，量化子任务写入quantitative_query。
+    未选择的子任务填空字符串。每个子任务应能单独理解。
+    保留指定的材料、股票代码、行情区间、复权方式和权重约束，不自行增加资产或参数。
+    依据材料解释风险属于基本面分析，利用行情计算风险属于量化。
+    画像只作背景，不能代替客户明确的本次任务。
+    返回类别、分类理由和对应子任务。""",
+            ),
+            ("human", "客户：{name}\n本次分析任务：{query}"),
+        ]
+    )
+    return router_prompt | model.with_structured_output(
+        RouteResult, method="function_calling"
+    )
+\end{lstlisting}
+
+\texttt{fundamental\_query} 和 \texttt{quantitative\_query}
+分别保存两个分析组件应回答的问题。
+例如，基本面任务应明确材料与公司，
+量化任务应明确股票代码、行情区间和权重上限。
+结构化输出约束了字段形式，任务内容仍需在方案确认时核对。
+
+\subsection{生成包含子任务的服务方案}
+
+本章继续使用 \texttt{ServicePlan}，
+增加 \texttt{tasks} 字典保存选定的子任务。
+后续分析节点从这份方案读取任务，
+使客户看到的方案与实际执行的内容相对应。
+
+\begin{lstlisting}[caption={生成包含专业子任务的服务方案},label={lst:week10-plan}]
+from advisor_lab.ch05_workflow import SERVICE_MENU, ServicePlan as BaseServicePlan
+from advisor_lab.ch06_rag import build_service_plan_v5
+
+class ServicePlan(BaseServicePlan):
+    tasks: dict[str, str] = Field(default_factory=dict)
+
+def build_service_plan(ctx: dict) -> ServicePlan:
+    route = ctx["classification"]
+    if route.route == "combined":
+        name = "基本面与量化协同分析"
+        fee = SERVICE_MENU["fundamental"]["fee"] + SERVICE_MENU["quantitative"]["fee"]
+    else:
+        single = build_service_plan_v5(ctx)
+        name, fee = single.name, single.total_fee
+
+    tasks = {}
+    if route.route in {"fundamental", "combined"}:
+        tasks["fundamental"] = route.fundamental_query.strip()
+    if route.route in {"quantitative", "combined"}:
+        tasks["quantitative"] = route.quantitative_query.strip()
+    if any(not query for query in tasks.values()):
+        raise ValueError("子任务不明确，请重新描述本次需求")
+    return ServicePlan(route=route.route, name=name, total_fee=fee, tasks=tasks)
+\end{lstlisting}
+
+单项积分沿用第五章，复合方案的积分由程序相加得到，共40积分。
+继续使用第九章的确认节点。\texttt{plan.model\_dump()} 将方案转成字典，新增的 \texttt{tasks} 也随方案交给 \texttt{interrupt()}。屏幕上显示哪些字段由 \texttt{show\_question()} 决定。本章让它在原有的方案名称、积分和预算之后逐项打印子任务，再询问客户是否同意。客户取消或预算不足时直接结束；免费澄清提示无需确认。
+
+\begin{lstlisting}[caption={在询问客户前展示专业子任务},label={lst:week10-display}]
+def show_question(value):
+    if isinstance(value, str):
+        print("顾问：", value)
+    else:
+        plan = value["plan"]
+        print(f"服务方案：{plan['name']}，所需 {plan['total_fee']} 积分，"
+              f"本次预算 {value['service_budget']} 积分。")
+        for key, task in plan.get("tasks", {}).items():
+            label = {"fundamental": "基本面子任务", "quantitative": "量化子任务"}[key]
+            print(f"{label}：{task}")
+        print(value["question"])
+\end{lstlisting}
+
+\subsection{安排顺序并汇总结果}
+
+复合方案先执行基本面分析，再执行量化分析，最后进入汇总节点。
+单项方案完成对应任务后直接汇总。
+本例中的两个子任务分别使用自己的材料和数据，
+前一个报告保存在状态中，供最终回答统一展示。
+
+汇总节点分段组织报告，基本面结果保留引用与证据标记，量化结果保留工具分析报告。
+
+\begin{lstlisting}[caption={安排处理顺序并汇总已有结果},label={lst:week10-summary}]
+def after_fundamental(state: ConversationState) -> str:
+    return (
+        "quantitative"
+        if state.ctx["plan"].route == "combined"
+        else "summarize"
+    )
+
+def summarize_node(state: ConversationState) -> dict:
+    result = dict(state.result)
+    result["report"] = "\n\n".join(
+        f"{title}：\n{result[key]['report']}"
+        for key, title in [
+            ("fundamental", "基本面解读"),
+            ("quantitative", "量化分析"),
+        ]
+        if key in result
+    )
+    return {"result": result, "path_trace": ["summarize"]}
+\end{lstlisting}
+
+\texttt{result["report"]} 是面向客户的汇总回答，
+\texttt{result["fundamental"]} 和 \texttt{result["quantitative"]}
+则分别保存专业结果。
+如果材料证据不足，或量化组件需要补充参数，
+这些说明也应保留在对应报告中。
+
+\section{运行智能投资顾问 v8}
+\label{sec:week10-v8}
+
+本节沿用第九章的状态类和人工确认机制，为复合任务构建协作图。
+画像提取、追问、人工确认和检查点继续使用，
+新增的复合路径在客户同意后依次完成两项分析。
+
+\subsection{连接协作图}
+
+本章重新注册分析节点与汇总节点，
+并在方案确认后的条件边中加入 \texttt{combined}。
+复合请求先进入基本面分析节点，
+再由 \texttt{after\_fundamental} 转向量化分析节点。下面列出配套函数 \texttt{collaboration\_builder()} 中与执行和汇总相关的边。它用 \texttt{ConversationState} 建图，并保留上一章的画像追问、确认和画像停止节点。
+
+\begin{lstlisting}[caption={连接专业分析与已有人工确认流程},label={lst:week10-graph}]
+conversation_builder.add_conditional_edges(
+    "confirm_plan",
+    after_confirm,
+    {"fundamental": "fundamental", "combined": "fundamental",
+     "quantitative": "quantitative", "clarify": "clarify", END: END},
+)
+conversation_builder.add_conditional_edges(
+    "fundamental", after_fundamental, ["quantitative", "summarize"]
+)
+conversation_builder.add_edge("quantitative", "summarize")
+for node in ["summarize", "clarify", "stop_profile"]:
+    conversation_builder.add_edge(node, END)
+\end{lstlisting}
+
+第九章的启动入口负责检查任务标识并初始化画像与追问计数。第十章显式传入新编译的协作图。为使恢复时能够读回专业任务，检查点的序列化配置加入本章扩展的分类结果和方案类型。
+
+\begin{lstlisting}[caption={沿用已有初始化过程启动 v8},label={lst:week10-entry}]
+from langgraph.checkpoint.memory import InMemorySaver
+from advisor_lab.ch09_interrupts import invest_advisor_v7, service_serializer
+from advisor_lab.ch10_collaboration import RouteResult, ServicePlan, collaboration_builder
+
+builder = collaboration_builder(model, chat_v3, fundamental_chain)
+serde = service_serializer(RouteResult, ServicePlan)
+conversation_graph = builder.compile(checkpointer=InMemorySaver(serde=serde))
+
+def invest_advisor_v8(user_input, thread_id="linyi_v8", *, max_questions=3):
+    return invest_advisor_v7(user_input, thread_id, max_questions=max_questions,
+                             graph=conversation_graph)
+\end{lstlisting}
+
+本例使用内存检查点观察运行过程。
+需要重启后恢复时，使用第九章的 \texttt{sqlite\_service\_graph(builder, filename, serde=serde)}，以相同类型配置重新打开文件，在同一任务标识下调用 \texttt{resume\_service()}。
+本章的新任务使用新的会话标识；
+先前已经暂停的任务继续在原来的图中恢复。
+
+\subsection{运行复合请求并核对结果}
+
+下面让林怡同时提出材料解读与组合计算两项需求。
+基本面分析依据模拟年报摘要，量化分析在客户同意方案后调用行情工具下载三只股票的前复权日线，再用本次取得的数据计算组合权重。
+程序先展示包含两个子任务的服务方案，
+收到“同意”后再执行分析。
+
+\begin{lstlisting}[caption={确认并运行两项专业分析},label={lst:week10-demo}]
+CUSTOMER_INPUT = (
+    "我叫林怡，风险偏好稳健，本金50万元，计划持有三年。"
+    "本次选择贵州茅台、平安银行和招商银行作为示例标的，"
+    "教学服务预算40积分。"
+    "请先依据模拟年报摘要解读贵州茅台的盈利情况并标明依据，"
+    "再下载贵州茅台（sh.600519）、平安银行（sz.000001）和招商银行（sh.600036）"
+    "从2023年9月1日至2025年8月29日的前复权日线，"
+    "用本次下载的数据计算经典最小方差权重，单只股票最多60%。"
+    "先展示服务方案，等我同意后再分析。"
+)
+thread_id = "linyi_v8_case"
+invest_advisor_v8(CUSTOMER_INPUT, thread_id=thread_id)
+result = resume_service(conversation_graph, thread_config(thread_id))
+print("本次方案：", result.get("ctx", {}).get("plan"))
+print("运行轨迹：", result["path_trace"])
+print("处理结果：", result["result"]["report"])
+\end{lstlisting}
+
+本例预期得到40积分的复合方案。
+确认时应核对两个子任务中的公司、行情区间和60\%权重上限。
+正常完成后，轨迹中会依次出现基本面分析、量化分析和汇总节点。
+如果只请求单项服务，轨迹中只会出现对应的分析节点；
+客户取消时，流程直接结束。
+
+\begin{lstlisting}[caption={核对材料引用与量化工具记录},label={lst:week10-inspect}]
+if "fundamental" in result["result"]:
+    print("基本面分析结果：", result["result"]["fundamental"])
+if "quantitative" in result["result"]:
+    for message in get_messages(
+        tool_agent, thread_id
+    ):
+        if message.type == "tool":
+            print("量化工具结果：", message.content)
+\end{lstlisting}
+
+核对基本面报告时，应结合引用片段与证据标记判断结论的材料依据。
+核对量化报告时，应检查工具使用的参数和实际返回值。
+两类结果分别保留，便于追踪最终回答中每部分内容的来源。

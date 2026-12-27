@@ -1,0 +1,510 @@
+% !TeX root = standalone.tex
+\chapter{从链式工作流到图式工作流}
+\label{chap:week07}
+\begin{revision}
+第五章已经为智能投资顾问建立了请求分类、方案展示和确认后执行的服务流程，
+提供基本面解读与量化分析两类服务，并保留需求澄清出口。
+第六章介绍了文档检索与基于材料生成回答的方法。
+本章继续使用这些组件，将基本面请求交给 RAG 链，
+量化请求交给已有量化 Agent，需求不明确时返回澄清提示，
+进一步学习如何通过图工作流组织这些步骤。
+\end{revision}
+
+前面的代码通过函数调用和条件判断串起这些步骤，并用字典传递数据。这种方式能够完成当前任务。不过，随着分析路径和处理步骤增加，要看清一次请求如何完成，就需要在多个函数之间来回查看：下一步由哪里决定？前一步的结果存在哪里？后面的步骤又使用了哪些数据？因此，我们需要一种{\bf 能够直接表达整个执行流程}的方式。
+
+本章引入 LangGraph，将已有流程组织成一张带``状态''的图。图中的节点对应具体处理步骤，边连接这些步骤，状态则保存请求、方案和分析结果等流程数据。每个节点从状态中读取所需内容，完成处理后返回更新，再由后续节点继续使用。这样，我们可以对照图中的连接关系理解执行顺序，也可以检查各个步骤带来的数据变化。
+
+\begin{revision}
+本章先通过简单示例介绍图的构建和运行，再设计共享状态，
+将请求整理、请求分类、方案生成和执行处理封装为四个节点，完成 v6a。
+为集中观察固定边与状态更新，本章在运行前由调用方提供执行许可；
+这与第五章先展示方案、再接收客户选择的交互方式有所不同。
+第八章再将画像追问和方案确认接入图中，
+使用条件边选择处理路径，并通过有限循环补全客户画像。
+\end{revision}
+
+%\subsection{从组件连接到图工作流}
+\section{图工作流基础}
+\subsection{从组件连接到图工作流}
+第五章中，我们使用 LCEL 将函数、提示模板和模型连接起来，并通过字典保存客户请求和处理中产生的中间结果。LangGraph 提供了另一种组织这类流程的方式：先定义整个工作流需要保存哪些信息，再把不同的处理步骤写成节点，并通过边规定这些节点之间的执行关系\parencite{lg2026graph0708}。
+
+因此，本章新增的重点并不是重新实现已有的分析功能，而是学习如何组织这些功能。具体来说，我们需要明确状态中包含哪些字段、各节点可以读取和更新哪些字段，以及节点之间如何连接。原有组件本身的职责并没有改变：金融工具仍然负责具体计算，RAG 仍然负责文档检索和基于来源生成回答。将这些组件放入图工作流，只是改变了流程的组织方式，并不会自动提高它们本身的分析准确性。此外，
+图工作流中也可以直接调用已有的 agent。例如，一个图节点可以调用第四章的量化 agent，另一个节点也可以调用第六章构建的 RAG 链。这样，LangGraph 负责协调不同组件之间的执行关系，而各组件继续完成自己原有的任务。
+
+\subsection{状态、节点与固定边}
+在图工作流中，状态用于保存整个流程需要共享的信息。比如，用户问题在流程开始时就已经存在，而分类结果、服务方案和分析结果则是在后续步骤中逐渐产生的。因此，状态中的字段并不需要一开始就全部有值，而是会随着工作流的运行不断补充和更新。
+
+节点可以理解为工作流中的一个处理步骤，通常写成一个 Python 函数。节点运行时会读取当前状态中自己需要的信息，完成相应处理，然后返回本次新增或修改的内容。LangGraph 会用这些返回结果更新当前状态；没有被本次节点修改的字段，则继续保留下来。
+
+边用于规定节点之间的执行顺序。固定边表示一个节点完成后，总是进入指定的下一个节点。例如，``整理请求 $\to$ 路由分类''表示每次完成请求整理后，都会继续执行路由分类。\texttt{START} 和 \texttt{END} 分别表示工作流的起点和终点，本身不承担具体的分析任务。与固定边不同，第八章还会介绍条件边，条件边可令工作流根据当前状态决定下一步进入哪个节点。
+
+\subsection{最小图的构建、编译与运行}
+
+下面先从一个最小示例开始，这个例子只做两件事：先去掉用户问题首尾多余的空格，再生成一句固定的任务描述。这一最小示例可以排除模型调用和业务逻辑的干扰，从而直接观察状态如何在不同节点之间传递和更新。
+
+这里使用第二章介绍的 \texttt{BaseModel} 定义状态。其中，\texttt{query} 保存用户最初输入的问题，\texttt{cleaned\_query} 保存整理后的问题，\texttt{answer} 保存最终生成的描述。后两个字段在流程开始时还没有内容，在相应节点执行后才会逐步写入。
+
+%\begin{lstlisting}[caption={安装配套运行环境},label={lst:week07-install}]
+%	%pip install "langchain>=1,<2" langgraph langchain-openai langchain-community langchain-text-splitters python-dotenv pydantic numpy pandas scipy baostock arch faiss-cpu pypdf
+%\end{lstlisting}
+\begin{lstlisting}[style=revisioncode,caption={构建并运行一个最小图},label={lst:week07-minimal}]
+from pydantic import BaseModel, Field
+from langgraph.graph import StateGraph, START, END
+
+
+class TaskState(BaseModel):
+    query: str
+    cleaned_query: str = ""
+    answer: str = ""
+
+
+def clean_query(state: TaskState) -> dict:
+    return {"cleaned_query": state.query.strip()}
+
+
+def describe_task(state: TaskState) -> dict:
+    return {"answer": f"本次需要处理：{state.cleaned_query}"}
+
+
+builder = StateGraph(TaskState)
+builder.add_node("clean", clean_query)
+builder.add_node("describe", describe_task)
+builder.add_edge(START, "clean")
+builder.add_edge("clean", "describe")
+builder.add_edge("describe", END)
+task_graph = builder.compile()
+
+task_result = task_graph.invoke({"query": "  分析材料中的集中度风险  "})
+print(task_result)
+\end{lstlisting}
+
+这段代码可以分成三个步骤理解。首先，通过 \texttt{add\_node()} 注册两个处理节点，再使用 \texttt{add\_edge()} 规定它们的执行顺序。随后调用 \texttt{compile()}，将前面定义的节点和连接关系整理成一个可以运行的图。最后，通过 \texttt{invoke()} 提供初始输入，图便会从 \texttt{START} 开始，依次执行两个节点，直到到达 \texttt{END}。
+
+在运行过程中，第一个节点通过 \texttt{state.query} 读取原始问题，去掉首尾空格后，只返回更新后的 \texttt{cleaned\_query}。原来的 \texttt{query} 并不会因此消失，而是继续保留在状态中。第二个节点再读取 \texttt{cleaned\_query}，生成 \texttt{answer}。因此，流程结束后得到的最终结果中会同时包含 \texttt{query}、\texttt{cleaned\_query} 和 \texttt{answer} 三个字段。
+
+需要注意的是，节点运行时接收到的是按照 \texttt{TaskState} 组织的状态对象，因此可以使用 \texttt{state.query} 这样的属性形式读取数据；节点返回的则是一个更新字典，用来说明这一步修改了哪些字段。而在图外部调用 \texttt{invoke()} 后，我们拿到的是整个工作流运行结束后的最终状态。这里的三种形式分别对应“节点读取状态”、“节点更新状态”和“调用方获得最终结果”，不要混为一谈。
+
+\section{工作流状态的设计与更新}
+\label{sec:week07-state}
+最小示例中的状态只有三个字符串，而真实的业务流程需要在多个步骤之间传递更多信息，例如用户请求、路由结果、服务方案和最终分析结果。本节将根据各处理步骤实际需要使用的信息来设计状态字段，并进一步说明这些字段的类型和更新方式。
+
+\subsection{从服务流程确定状态字段}
+
+\begin{revision}
+在生成服务方案之前，程序需要知道客户的原始问题、画像和会话标识。
+请求整理后保存问题、姓名、风险偏好和服务预算；
+分类后加入处理类别，方案生成后加入服务内容、所需积分和确认状态。
+%本章由运行代码的人将客户是否同意执行填写为 \texttt{approved}，
+%这里称运行代码的一方为调用方。
+%执行节点依据这一参数处理分析请求，最终将报告或未执行说明写入状态。
+本章由调用方在启动图之前通过 \texttt{approved} 指定执行许可，执行节点读取该值和服务预算，并将报告或未执行说明写入状态。
+\end{revision}
+
+%本章继续使用第五章和第六章中的 \texttt{ctx} 字典，保存整理后的请求、客户信息、分类结果和服务方案。为便于复用已有函数，本章将这个字典整体作为工作流状态中的一个字段，并保留其中各字段原有的名称和含义。除 \texttt{ctx} 外，工作流状态还保存原始输入、客户的确认结果、分析结果和运行轨迹。表\ref{tab:week07-fields}列出了主要状态字段的含义，以及读取或更新这些字段的节点。
+本章继续使用第五章和第六章中的 \texttt{ctx} 字典，保存整理后的请求、客户信息、分类结果和服务方案。为便于复用已有函数，本章将这个字典整体作为工作流状态中的一个字段，并保留其中各字段原有的名称和含义。除 \texttt{ctx} 外，工作流状态还保存原始输入、调用方预先给出的执行许可、分析结果和运行轨迹。表\ref{tab:week07-fields}列出了主要状态字段的含义，以及读取或更新这些字段的节点。
+
+\begin{table}[H]
+	\centering\small
+	\caption{工作流状态中的主要字段}
+	\label{tab:week07-fields}
+	\begin{tabular}{p{0.38\linewidth}p{0.54\linewidth}}
+		\toprule
+		字段 & 含义或来源\\
+		\midrule
+		\texttt{user\_input} & 用户提交的原始问题\\
+		\texttt{profile} & 调用方提供的客户画像\\
+		\texttt{thread\_id} & 调用方提供的会话标识\\
+		\texttt{ctx["query"]} & 整理后的问题，供后续分类和分析使用\\
+		\texttt{ctx["name"]} & 从客户画像中提取的姓名\\
+		\texttt{ctx["risk\_preference"]} & 从客户画像中提取的风险偏好\\
+		\texttt{ctx["service\_budget"]} & 从客户画像中提取的本次服务积分预算\\
+		\texttt{ctx["thread\_id"]} & 传递给业务函数使用的会话标识\\
+%		\texttt{ctx["route"]} & 请求分类结果，包括分析路径及选择理由\\
+\texttt{ctx["classification"]} & 请求分类结果，包括分析路径及选择理由\\
+		\texttt{ctx["plan"]} & 服务方案，包括服务内容、所需积分及确认状态\\
+%		\texttt{approved} & 调用方传入的客户确认结果，表示是否同意执行\\
+\texttt{approved} & 调用方启动图时给出的执行许可\\
+		\texttt{result} & 分析结果，或未执行分析的原因说明\\
+		\texttt{path\_trace} & 按执行顺序记录的节点名称\\
+		\bottomrule
+	\end{tabular}
+\end{table}
+
+表中的 \texttt{ctx["query"]} 表示 \texttt{ctx} 字典中的
+\texttt{query} 字段，其余写法以此类推。
+\texttt{profile} 保留调用方提供的客户画像；
+请求整理节点从中提取姓名、风险偏好和服务预算，
+写入 \texttt{ctx}，供后续业务函数使用。
+会话标识也保存在 \texttt{ctx} 中，以适配前几章已有的函数接口。
+这里直接沿用画像中的风险偏好，不重新评估客户风险等级。
+\texttt{service\_budget} 表示本次服务可使用的教学积分，
+%不代表投资本金，也不用于记录实际 API 费用。{\color{red}@关于上表中字段的介绍是否全面、没有遗漏重要字段？@}
+不代表投资本金，也不用于记录实际 API 费用。
+
+\subsection{使用 BaseModel 定义共享状态}
+
+确定工作流中需要保存哪些信息后，就可以进一步定义状态结构。本章使用 \texttt{BaseModel} 定义 \texttt{FinancialAgentState}，统一声明工作流需要保存的字段，并为这些字段指定类型和初始值\parencite{pydantic2024doc,lg2026graph0708}。
+
+\begin{lstlisting}[style=revisioncode,caption={定义智能投资顾问的共享状态},label={lst:week07-state}]
+from pydantic import BaseModel, Field
+from typing import Annotated
+import operator
+
+
+class FinancialAgentState(BaseModel):
+    user_input: str = ""
+    profile: dict = Field(default_factory=dict)
+    thread_id: str = ""
+    ctx: dict = Field(default_factory=dict)
+    approved: bool = False
+    result: dict = Field(default_factory=dict)
+    path_trace: Annotated[list[str], operator.add] = Field(
+        default_factory=list
+    )
+\end{lstlisting}
+
+这些默认值主要用于初始化状态。例如，\texttt{ctx} 和 \texttt{result} 在流程开始时都是空字典，之后分别用于保存业务信息和分析结果；\texttt{path\_trace} 初始为空列表，并在节点依次执行时记录实际经过的路径。其中，\texttt{Annotated} 与 \texttt{operator.add} 用来规定 \texttt{path\_trace} 的更新方式，使新的轨迹可以追加到已有列表中。具体的更新规则将在下一小节介绍。
+
+%节点运行时，可以直接通过状态对象的属性读取外层字段。例如，\texttt{state.user\_input} 表示用户最初输入的问题，\texttt{state.approved} 表示客户是否已经同意执行服务。对于保存在 \texttt{ctx} 中的业务信息，则需要进一步按照字典的方式读取。例如，请求整理完成后，可以通过 \texttt{state.ctx["query"]} 取得整理后的问题。
+节点运行时，可以直接通过状态对象的属性读取外层字段。例如，\texttt{state.user\_input} 表示用户最初输入的问题，\texttt{state.approved} 表示调用方是否预先允许执行分析。对于保存在 \texttt{ctx} 中的业务信息，则需要进一步按照字典的方式读取。例如，请求整理完成后，可以通过 \texttt{state.ctx["query"]} 取得整理后的问题。
+
+%分类结果和服务方案也继续保存在 \texttt{ctx} 中，分别对应 \texttt{route} 和 \texttt{plan} 两个键。它们仍然使用第五章中定义的 \texttt{RouteResult} 和 \texttt{ServicePlan} 对象。例如，
+%\texttt{state.ctx["route"]} 取得的是完整的分类结果对象，而
+%\texttt{state.ctx["route"].route} 则进一步读取其中保存的具体分析路径。服务方案中的字段也可以按照相同方式访问。
+分类结果和服务方案也继续保存在 \texttt{ctx} 中，分别对应 \texttt{classification} 和 \texttt{plan} 两个键。它们仍然使用第五章中定义的 \texttt{RouteResult} 和 \texttt{ServicePlan} 对象。例如，
+\texttt{state.ctx["classification"]} 取得的是完整的分类结果对象，而
+\texttt{state.ctx["classification"].route} 则进一步读取其中保存的具体分析路径。服务方案中的字段也可以按照相同方式访问。
+
+使用 \texttt{BaseModel} 的一个好处，是在创建状态对象时可以检查输入是否符合预先声明的数据结构和字段类型。不过，这种检查主要解决的是“数据格式是否正确”，而不是“业务条件是否满足”。例如，一个服务预算即使是合法的数值，也仍然可能低于当前方案所需的积分。因此，状态类负责规定信息如何保存和读取，而预算是否充足、客户是否同意执行，以及某条分析路径是否能够继续运行，仍然需要由具体节点根据业务规则进行判断。
+
+\subsection{节点如何更新状态}
+
+节点完成处理后，需要把本次产生的新结果写回工作流状态进行保存。最常见的做法是让节点返回一个字典，其中只包含这一步需要更新的字段。LangGraph 会根据这个返回值自动更新当前状态；没有出现在返回字典中的字段，则继续保留原来的值。
+
+例如，如果某个节点返回 \texttt{\{"result": new\_result\}}，那么状态中的 \texttt{result} 会被替换为 \texttt{new\_result}，而 \texttt{profile}、\texttt{thread\_id} 等其他字段不会发生变化。也就是说，节点通常只需要返回自己负责修改的部分，而不必重新返回完整状态。
+
+本章中的大多数字段都采用这种“新值替换旧值”的更新方式。不过，\texttt{path\_trace} 是一个例外。它用于记录工作流实际经过了哪些节点，因此我们希望新的节点名称能够追加到已有轨迹之后，而不是覆盖原来的内容。
+为此，上一小节将该字段定义为 \texttt{Annotated[list[str], operator.add]}。其中，\texttt{list[str]} 表示该字段保存一个字符串列表，而 \texttt{operator.add} 规定了更新时的合并方式：将原有列表和节点新返回的列表拼接起来\parencite{lg2026graph0708}。例如，如果当前轨迹为 \texttt{["normalize"]}，分类节点返回 \texttt{\{"path\_trace": ["router"]\}}，更新后的轨迹就会变成 \texttt{["normalize", "router"]}。
+因此，每个节点只需要返回自己对应的名称即可，不需要把之前已经记录过的轨迹再次返回，否则会造成重复。
+
+另一个需要注意的是 \texttt{ctx}。虽然 \texttt{ctx} 本身是一个字典，但在当前状态定义中，它仍然被当作一个普通字段处理。因此，当节点返回新的 \texttt{ctx} 时，LangGraph 会用这个新字典替换原来的整个 \texttt{ctx}，而不会自动把两个字典中的键合并起来。
+
+%例如，如果原来的 \texttt{ctx} 中已经保存了用户问题、客户信息和预算，而分类节点只返回 \texttt{\{"ctx": \{"route": new\_route\}\}}，那么新的 \texttt{ctx} 中就只剩下 \texttt{route}，原有信息都会被覆盖。为了保留已有内容，可以先复制当前的 \texttt{ctx}，再加入本节点产生的新结果：
+例如，如果原来的 \texttt{ctx} 中已经保存了用户问题、客户信息和预算，而分类节点只返回 \texttt{\{"ctx": \{"classification": new\_route\}\}}，那么新的 \texttt{ctx} 中就只剩下 \texttt{classification}，原有信息都会被覆盖。为了保留已有内容，可以先复制当前的 \texttt{ctx}，再加入本节点产生的新结果：
+
+%\begin{lstlisting}[style=revisioncode,caption={保留已有业务信息并加入分类结果},label={lst:week07-update}]
+%def router_node(state: FinancialAgentState) -> dict:
+%    ctx = dict(state.ctx)
+%    ctx["route"] = router_chain.invoke(ctx)
+%    return {"ctx": ctx, "path_trace": ["router"]}
+%\end{lstlisting}
+\begin{lstlisting}[caption={保留已有业务信息并加入分类结果},label={lst:week07-update}]
+from advisor_lab.ch05_workflow import build_router_chain
+
+router_chain = build_router_chain(model)
+
+def router_node(state: FinancialAgentState) -> dict:
+    ctx = dict(state.ctx)
+    ctx["classification"] = router_chain.invoke(ctx)
+    return {"ctx": ctx, "path_trace": ["router"]}
+\end{lstlisting}
+
+这个节点同时更新了两个字段。其中，\texttt{ctx} 被替换为加入分类结果后的完整字典，\texttt{path\_trace} 则在原有轨迹后追加 \texttt{"router"}。其他没有出现在返回字典中的状态字段仍然保持原值，后续节点可以继续使用。
+\section{智能投资顾问的节点与图构建}
+\label{sec:week07-nodes}
+前一节定义了工作流需要保存的数据，本节将已有功能写成四个节点，再用固定边连接起来。一次请求会依次经过请求整理、请求分类、方案生成和执行处理，每个节点都将自己的处理结果写入状态，供后续步骤使用。
+
+%本章仍由调用方提供原始问题、客户信息和会话标识，并在启动图时通过 \texttt{approved} 指定是否允许执行分析。这里不接入画像的自动提取，也不在图运行途中接收客户回复。与第五、六章分两次调用的示例相比{\color{red}@这个分两次调用是什么意思？@}，本章将各步处理合并为一次调用，以便集中观察数据如何沿固定顺序传递。
+第五、六章先调用方案入口向客户展示方案，再根据客户的选择调用执行入口。为了观察固定边上的状态更新，本章在启动图时一次性传入问题、画像、会话标识和执行许可 \texttt{approved}。图会连续运行四个节点，中途不需要客户回复。
+
+\subsection{逐步生成请求、分类结果和服务方案}
+刚开始时，状态中的 \texttt{user\_input}、\texttt{profile}、\texttt{thread\_id} 和 \texttt{approved} 已由调用方提供，而 \texttt{ctx} 还是空字典。前三个节点逐步向这个字典中加入业务数据。
+
+%第一个是请求整理节点 \texttt{normalize}。它将原始问题、客户信息和会话标识交给第五章定义的 \texttt{normalize} 组件。这个组件去除问题首尾的空白，检查输入和服务预算，再返回包含整理后的问题、姓名、风险偏好、预算和会话标识的字典。
+请求整理节点将原始问题、客户画像和会话标识交给第五章的 \texttt{normalize\_request} 函数。它去除问题首尾的空白，检查问题和服务预算，并将分类所需的信息整理为字典。
+
+%\begin{lstlisting}[style=revisioncode,caption={请求整理节点生成业务数据字典},label={lst:week07-nodes}]
+%def normalize_node(state: FinancialAgentState) -> dict:
+%    ctx = normalize.invoke(
+%        {
+%            "user_input": state.user_input,
+%            "profile": state.profile,
+%            "thread_id": state.thread_id,
+%        }
+%    )
+%    return {"ctx": ctx, "path_trace": ["normalize"]}
+%\end{lstlisting}
+\begin{lstlisting}[caption={请求整理节点生成业务数据字典},label={lst:week07-nodes}]
+from advisor_lab.ch05_workflow import normalize_request
+
+def normalize_node(state: FinancialAgentState) -> dict:
+    ctx = normalize_request(
+        {
+            "user_input": state.user_input,
+            "profile": state.profile,
+            "thread_id": state.thread_id,
+        }
+    )
+    return {"ctx": ctx, "path_trace": ["normalize"]}
+\end{lstlisting}
+
+局部变量 \texttt{ctx} 接收整理组件的返回值。节点返回 \texttt{\{"ctx": ctx, ...\}} 后，图就将这个字典写入状态的 \texttt{ctx} 字段，并在轨迹中追加 \texttt{"normalize"}。此时分类所需的数据已经准备好了，但还没有分类结果或服务方案。
+
+\begin{revision}
+第二个是分类节点 \texttt{router}。
+它读取 \texttt{state.ctx}，调用第五章的 \texttt{router\_chain}，
+将请求分为 \texttt{fundamental}、\texttt{quantitative} 或 \texttt{clarify}。
+分类结果只表示处理方向，不表示已经检索文档或调用计算工具。
+\end{revision}
+
+%\begin{lstlisting}[style=revisioncode,caption={分类节点向业务数据中加入分类结果},label={lst:week07-router}]
+%def router_node(state: FinancialAgentState) -> dict:
+%    ctx = dict(state.ctx)
+%    ctx["route"] = router_chain.invoke(ctx)
+%    return {"ctx": ctx, "path_trace": ["router"]}
+%\end{lstlisting}
+分类节点已在代码清单~\ref{lst:week07-update} 中定义，构建图时直接注册该函数。
+
+%\texttt{router\_chain} 返回一个 \texttt{RouteResult} 对象，保存分析路径和选择理由。节点将它加入 \texttt{ctx["route"]}。这里的 \texttt{router} 是节点名称，\texttt{route} 是保存分类结果的字典键。先复制当前 \texttt{ctx}，再加入新字段，可以在返回更新时保留原来的问题、客户信息和预算。
+\texttt{router\_chain} 返回一个 \texttt{RouteResult} 对象，保存分析路径和选择理由。节点将它加入 \texttt{ctx["classification"]}。这里的 \texttt{router} 是节点名称，\texttt{classification} 是保存分类结果的字典键。先复制当前 \texttt{ctx}，再加入新字段，可以在返回更新时保留原来的问题、客户信息和预算。
+
+%第三个是方案生成节点 \texttt{service\_plan}。它读取已有分类结果，调用第五章的 \texttt{build\_service\_plan}，从服务菜单中取得服务名称和所需积分，形成 \texttt{ServicePlan} 对象。
+方案生成节点使用第六章配套库的 \texttt{build\_service\_plan\_v5}，按已有分类结果生成服务方案。基本面服务展示为“基本面材料解读（附来源）”，所需积分沿用第五章菜单。
+
+%\begin{lstlisting}[style=revisioncode,caption={方案生成节点加入服务方案},label={lst:week07-plan}]
+%def service_plan_node(state: FinancialAgentState) -> dict:
+%    ctx = dict(state.ctx)
+%    ctx["plan"] = build_service_plan(ctx)
+%    return {"ctx": ctx, "path_trace": ["service_plan"]}
+%\end{lstlisting}
+\begin{lstlisting}[caption={方案生成节点加入服务方案},label={lst:week07-plan}]
+from advisor_lab.ch06_rag import build_service_plan_v5
+
+def service_plan_node(state: FinancialAgentState) -> dict:
+    ctx = dict(state.ctx)
+    ctx["plan"] = build_service_plan_v5(ctx)
+    return {"ctx": ctx, "path_trace": ["service_plan"]}
+\end{lstlisting}
+
+方案保存在 \texttt{ctx["plan"]} 中，初始状态为 \texttt{pending}，表示尚未处理执行请求。这一步只生成方案，不开展分析。前三个节点如何补充数据，见表\ref{tab:week07-node-fields}。
+
+\begin{table}[htbp]
+	\centering\small
+	\caption{前三个节点如何逐步补充业务数据}
+	\label{tab:week07-node-fields}
+	\begin{tabular}{p{0.22\linewidth}p{0.31\linewidth}p{0.37\linewidth}}
+		\toprule
+		节点 & 使用的数据 & 处理后 \texttt{ctx} 的内容\\
+		\midrule
+		\texttt{normalize} & 原始问题、客户信息、会话标识 & 整理后的问题、姓名、风险偏好、预算和会话标识\\
+%		\texttt{router} & 整理好的问题和客户信息 & 保留已有内容，增加分类结果 \texttt{route}\\
+\texttt{router} & 整理好的问题和客户信息 & 保留已有内容，增加分类结果 \texttt{classification}\\
+		\texttt{service\_plan} & 分类结果 & 保留已有内容，增加服务方案 \texttt{plan}\\
+		\bottomrule
+	\end{tabular}
+\end{table}
+
+\subsection{根据执行许可和预算处理分析请求}
+\begin{revision}
+第四个是执行节点 \texttt{execute}。
+%本章对第六章的 \texttt{execute\_v5} 作相应调整，函数名和调用参数保持不变：
+%沿用第五章的三类路由与预算、确认规则，仅将基本面路径替换为 RAG。
+%澄清请求直接返回提示，其余请求在预算允许且客户同意时执行。
+%结果仍使用 \texttt{report} 保存回答，RAG 另外保留 \texttt{citations}、
+%\texttt{insufficient\_evidence} 和 \texttt{conflicting\_evidence}。
+%配套 Notebook 的准备部分沿用这些字段，不再设置异常备用结果字段。
+第六章的 \texttt{build\_v5} 返回方案入口和执行入口。图中的前三个节点已经生成方案，这里只取执行入口 \texttt{execute\_v5}，直接处理同一个方案。它检查方案是否已经处理，对专业分析检查预算和执行许可；澄清请求直接返回追问。基本面分析通过 \texttt{fundamental\_chain.invoke(ctx)} 返回报告、引用和证据标记，量化请求交给原有量化组件。
+\end{revision}
+
+%\begin{lstlisting}[style=revisioncode,caption={沿用服务规则并执行已有分析组件},label={lst:week07-execute-v5}]
+%def execute_v5(ctx, approved: bool = False):
+%    plan = ctx["plan"]
+%    if plan.route == "clarify":
+%        return {"report": branch.invoke(ctx)}
+%    if plan.total_fee > ctx["service_budget"]:
+%        plan.confirmed_service_plan = "rejected"
+%        return {"report": "积分预算不足，本次未执行分析。"}
+%    if not approved:
+%        plan.confirmed_service_plan = "rejected"
+%        return {"report": "本次方案未获同意，未执行分析。"}
+%    plan.confirmed_service_plan = "approved"
+%    if plan.route == "fundamental":
+%        return rag_chain.invoke(ctx["query"])
+%    return {"report": branch.invoke(ctx)}
+%\end{lstlisting}
+\begin{lstlisting}[caption={取得第六章的方案执行入口},label={lst:week07-execute-v5}]
+from advisor_lab.ch06_rag import build_v5
+
+_, execute_v5 = build_v5(model, chat_v3, fundamental_chain)
+\end{lstlisting}
+
+\begin{revision}
+下面将 \texttt{execute\_v5} 放入执行节点。节点从状态读取请求与许可，完成处理后返回方案的新状态及处理结果。
+\end{revision}
+
+\begin{lstlisting}[style=revisioncode,caption={执行节点保存方案的新状态和处理结果},label={lst:week07-execute}]
+def execute_node(state: FinancialAgentState) -> dict:
+    ctx = dict(state.ctx)
+    ctx["plan"] = ctx["plan"].model_copy()
+    result = execute_v5(ctx, approved=state.approved)
+    return {"ctx": ctx, "result": result, "path_trace": ["execute"]}
+\end{lstlisting}
+
+\texttt{execute\_v5} 会修改方案的确认状态。复制 \texttt{ctx} 字典时，其中的方案对象仍与原字典共用，因此这里再用 \texttt{model\_copy()} 复制方案。修改后的方案随 \texttt{ctx} 返回，分析结果或未执行说明则写入 \texttt{result}。
+
+\begin{revision}
+无论分类是什么、客户是否允许分析，图都会运行到执行节点。
+澄清请求直接返回提示，不要求分析许可；
+基本面与量化请求则检查预算和 \texttt{approved}，未获允许时只返回未执行说明。
+因此，轨迹中出现 \texttt{"execute"} 不代表已经调用检索或计算工具。
+\end{revision}
+
+本章的 \texttt{approved} 是运行前提供的参数，并不是在生成本次方案后再向客户询问得到的结果。这个示例用于演示既定参数下的流程运行，不实现针对新方案的交互确认。
+
+\subsection{用固定边连接四个节点}
+四个节点定义好后，就可以按照图\ref{fig:week07-flow}所示的顺序连接起来。各节点的执行顺序始终相同；预算检查和分析分支选择仍在已有执行函数内部完成。
+
+\begin{figure}[htbp]
+	\centering
+	\begin{tikzpicture}[node distance=0.4cm,every node/.style={font=\small},
+		box/.style={draw,rounded corners,minimum width=2.6cm,minimum height=0.8cm},arr/.style={-Stealth}]
+		\node[box] (n) {整理请求};
+		\node[box,right=of n] (r) {请求分类};
+		\node[box,right=of r] (p) {生成方案};
+		\node[box,right=of p] (e) {处理执行请求};
+		\draw[arr] (n)--(r); \draw[arr] (r)--(p); \draw[arr] (p)--(e);
+	\end{tikzpicture}
+	\caption{用固定边依次连接四个处理节点}
+	\label{fig:week07-flow}
+\end{figure}
+
+\begin{lstlisting}[style=revisioncode,caption={构建单一工作流并定义调用入口},label={lst:week07-graph}]
+builder = StateGraph(FinancialAgentState)
+builder.add_node("normalize", normalize_node)
+builder.add_node("router", router_node)
+builder.add_node("service_plan", service_plan_node)
+builder.add_node("execute", execute_node)
+
+builder.add_edge(START, "normalize")
+builder.add_edge("normalize", "router")
+builder.add_edge("router", "service_plan")
+builder.add_edge("service_plan", "execute")
+builder.add_edge("execute", END)
+advisor_graph = builder.compile()
+
+
+def invest_advisor_v6a(
+    user_input, profile, thread_id="linyi_v6a", *, approved: bool = False
+):
+    return advisor_graph.invoke(
+        {
+            "user_input": user_input,
+            "profile": profile,
+            "thread_id": thread_id,
+            "approved": approved,
+            "path_trace": [],
+        }
+    )
+\end{lstlisting}
+
+\texttt{add\_node()} 将节点名称与处理函数对应起来，\texttt{add\_edge()} 规定执行顺序。图运行到一个节点时，将当前状态交给对应函数，合并返回的更新，再执行下一个节点。\texttt{compile()} 之后得到的 \texttt{advisor\_graph} 就是完整工作流。
+
+调用方只需调用一次 \texttt{invest\_advisor\_v6a}，提供问题、客户信息、会话标识和执行许可。\texttt{approved} 默认是 \texttt{False}；调用时可通过 \texttt{approved=True} 明确传入允许执行的参数。\texttt{ctx} 和 \texttt{result} 不需要提前填写，它们由各节点依次产生。每次调用都会从新的初始状态开始，返回包含分类、方案、处理结果和完整轨迹的字典。
+
+节点内部用 \texttt{state.ctx} 读取状态对象；调用方收到返回字典后，则用 \texttt{state["ctx"]} 读取业务数据，用 \texttt{state["result"]} 读取处理结果。第八章再进一步把执行函数中的部分判断和路径选择表示为图中的条件边。
+
+\section{工作流运行与状态检查}
+\label{sec:week07-check}
+上一节已经将四个节点连成一张图，下面先通过一次调用取得完整处理结果，再观察同一次运行中各节点如何补充状态。本节关注的是固定顺序下的数据变化：分类结果会交给执行节点使用，但不会改变图中四个节点的连接关系。
+
+\subsection{一次调用取得完整处理结果}
+下面由调用方提供林怡的客户信息、40积分教学预算和执行许可 \texttt{approved=True}。调用 \texttt{invest\_advisor\_v6a} 后，程序会依次整理请求、判断分析类型、生成服务方案，并处理分析请求，最后返回完整状态。
+
+%\begin{lstlisting}[style=revisioncode,caption={一次运行完整工作流并读取最终状态},label={lst:week07-demo}]
+%lin_yi_profile = {
+%    "name": "林怡",
+%    "risk_preference": "medium_low",
+%    "service_budget": 40,
+%}
+%state = invest_advisor_v6a(
+%    "请根据已有文档总结科技类ETF的集中度风险，并标明依据。", lin_yi_profile, approved=True
+%)
+%print("分类：", state["ctx"]["route"].model_dump())
+%print("方案：", state["ctx"]["plan"].model_dump())
+%print("处理结果：", state["result"])
+%print("运行轨迹：", state["path_trace"])
+%\end{lstlisting}
+\begin{lstlisting}[caption={一次运行完整工作流并读取最终状态},label={lst:week07-demo}]
+lin_yi_profile = {
+    "name": "林怡",
+    "risk_preference": "medium_low",
+    "service_budget": 40,
+}
+state = invest_advisor_v6a(
+    "请根据已有文档总结科技类ETF的集中度风险，并标明依据。", lin_yi_profile, approved=True
+)
+print("分类：", state["ctx"]["classification"].model_dump())
+print("方案：", state["ctx"]["plan"].model_dump())
+print("处理结果：", state["result"])
+print("运行轨迹：", state["path_trace"])
+\end{lstlisting}
+
+这里的四个 \texttt{print()} 都在图运行结束后执行。它们分别读取最终状态中的分类、服务方案、处理结果和运行轨迹，并不是在节点之间暂停程序。图中也没有根据分类结果分出不同的执行边：无论分类是什么，下一步都按固定边继续运行，最终进入 \texttt{execute} 节点。
+
+\begin{revision}
+图运行结束后，通过 \texttt{state["result"]} 查看处理结果。
+本例应进入基本面路径，应检查回答中的引用是否支持结论；
+量化路径则核对工具返回的计算结果。
+预算不足或未同意时返回未执行说明，材料不足时由 RAG 说明无法确认的内容。
+运行轨迹只记录节点是否运行，具体完成了什么仍需结合结果检查。
+\end{revision}
+
+\subsection{观察各节点如何更新状态}
+\texttt{invoke()} 返回工作流结束时的状态。如果想知道分类结果、服务方案和处理结果分别在哪一步产生，可以改用 \texttt{stream()}，在同一次运行过程中查看各步输出。\texttt{updates} 模式显示节点返回了哪些更新，\texttt{values} 模式显示这些更新合并后的状态\parencite{lg2026stream0708}。
+
+\begin{lstlisting}[style=revisioncode,caption={在一次运行中查看节点更新和当前状态},label={lst:week07-stream}]
+initial = {
+    "user_input": "请根据已有文档总结科技类ETF的集中度风险，并标明依据。",
+    "profile": lin_yi_profile,
+    "thread_id": "linyi_v6a_inspect",
+    "approved": True,
+    "path_trace": [],
+}
+for mode, data in advisor_graph.stream(
+    initial, stream_mode=["updates", "values"]
+):
+    if mode == "updates":
+        print("节点更新：", data)
+    else:
+        print("当前业务字段：", list(data.get("ctx", {})))
+        print("当前轨迹：", data.get("path_trace", []))
+        print("当前结果：", data.get("result", {}))
+\end{lstlisting}
+
+这段代码会重新运行完整工作流，包括模型分类以及允许执行时的分析处理，并不是读取上一次调用的历史记录。执行过程中，\texttt{stream()} 依次输出节点更新和当前状态；输出这些内容不会暂停图并等待客户回复。使用模型、嵌入或其他联网服务时，这次运行也会产生相应请求。
+
+在 \texttt{values} 输出中，最先看到的是初始输入，此时 \texttt{ctx} 还没有业务数据，\texttt{result} 也还没有处理结果。随后每完成一个节点，就可以看到状态增加了哪些内容。前三个节点逐步补全 \texttt{ctx}，最后的执行节点才写入 \texttt{result}，具体变化见表\ref{tab:week07-changes}。
+
+\begin{table}[htbp]
+	\centering\small
+	\caption{四个节点依次运行时的状态变化}
+	\label{tab:week07-changes}
+	\begin{tabular}{p{0.18\linewidth}p{0.53\linewidth}p{0.19\linewidth}}
+		\toprule
+		步骤 & 数据变化 & 轨迹新增项\\
+		\midrule
+		初始输入 & 问题、客户信息、会话标识和执行许可已提供 & 无\\
+		整理后 & 生成 \texttt{ctx}，保存问题、客户信息和预算 & \texttt{normalize}\\
+%		分类后 & \texttt{ctx} 增加分类结果 \texttt{route} & \texttt{router}\\
+分类后 & \texttt{ctx} 增加分类结果 \texttt{classification} & \texttt{router}\\
+		方案生成后 & \texttt{ctx} 增加服务方案 \texttt{plan}，尚无分析结果 & \texttt{service\_plan}\\
+%		执行处理后 & 更新方案状态，将分析内容或原因说明写入 \texttt{result} & \texttt{execute}\\
+执行处理后 & 记录方案状态，将分析内容或原因说明写入 \texttt{result} & \texttt{execute}\\
+		\bottomrule
+	\end{tabular}
+\end{table}
+
+%读取输出时，可以重点检查三个问题：分类之后，\texttt{ctx} 中原来的问题和预算是否还在；每完成一个节点，轨迹是否只增加一个名称；执行节点完成后，\texttt{result} 是否包含分析内容或明确的原因说明。如果分类后只剩 \texttt{route}，通常是节点返回了不完整的 \texttt{ctx}；如果轨迹出现重复前缀，则应检查是否把旧轨迹再次作为新增内容返回。
+读取输出时，可以重点检查三个问题：分类之后，\texttt{ctx} 中原来的问题和预算是否还在；每完成一个节点，轨迹是否只增加一个名称；执行节点完成后，\texttt{result} 是否包含分析内容或明确的原因说明。如果分类后只剩 \texttt{classification}，通常是节点返回了不完整的 \texttt{ctx}；如果轨迹出现重复前缀，则应检查是否把旧轨迹再次作为新增内容返回。
+
+至此，智能投资顾问 v6a 已经能够在一次调用中运行四个节点，并保留各步产生的数据和执行轨迹。第八章再介绍条件边和有限循环，届时才会根据状态选择图中的不同去向，或返回前面的节点重新处理。

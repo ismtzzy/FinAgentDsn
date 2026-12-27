@@ -1,0 +1,144 @@
+\chapter{高频协方差与量化配置}
+\label{chap:week11}
+在给定权重下，投资组合的风险既取决于每项资产自身的波动，也取决于资产之间的协方差。以持有两只股票的多头组合为例，在权重和两只股票各自的波动率相同的条件下，两只股票的收益越倾向于同涨同跌，组合的分散化效果就越弱。如果资产之间的联动随时间变化，每日调整权重的投资者就面临一个估计问题：怎样用截至今天收盘时的行情，判断下一交易日的组合风险？
+
+第四章用收盘到收盘的日收益估计样本协方差。若把估计窗口限定在最近五个交易日，每对资产只有五组收益可供比较，单日的大幅涨跌就可能明显影响结果。把窗口延长到半年，观测数随之增加，但几个月前的联动关系也会进入估计。市场状态变化时，较长的窗口可能掩盖近期协方差的变化。
+
+Fan、Li 和 Yu 在研究短期组合配置时，利用日内行情增加近期的观测数\parencite{fan2012hf}。例如，两只股票上午同时下跌、下午同时回升，收盘价都接近前一日收盘价。当天的两个日收益都接近零，而相同时段的日内收益却记录了两只股票共同下跌和回升的过程。在相同的几个交易日内提高观测频率，就能利用这些信息估计近期的日内协方差。
+
+本章先用同步的五分钟收益构造逐日已实现协方差矩阵（realized covariance，RC），再比较两种配置方法：直接用最近一个交易日的 RC 估计次日的日内风险，或用 HAR-Cholesky 模型预测次日的协方差矩阵。在相同的资产集合和约束下，两种风险估计分别给出一组最小方差权重。章末将这一计算过程接入第十章的量化分析流程。
+
+\section{从日线到五分钟行情}
+\label{sec:week11-data}
+计算日内协方差，首先要取得各项资产在相同交易区间的价格。下面以贵州茅台、平安银行和招商银行为例，沿用第四章的 BaoStock 数据源\parencite{baostock2026}，按五分钟频率下载不复权行情。每个完整交易日有48个五分钟区间，每个区间都可以计算一组三只股票的日内收益。
+
+\begin{lstlisting}[caption={获取贵州茅台、平安银行和招商银行的五分钟行情}]
+report = fetch_five_minute_data.invoke({
+    "assets": ["sh.600519", "sz.000001", "sh.600036"],
+    "start_date": "2025-01-02",
+    "end_date": "2025-08-29",
+    "output_csv": "data/my_assets_5min.csv",
+})
+\end{lstlisting}
+
+\subsection{按同一交易区间计算收益}
+以某个交易日上午为例，时间戳 09:35 对应开盘后的第一个五分钟区间。对每只股票，工具取这条记录的开盘价 $O_{09:35}$ 和收盘价 $C_{09:35}$，计算对数收益 $\log(C_{09:35}/O_{09:35})$。到 09:40，上一条记录的收盘价已经可用，第二个区间的收益为 $\log(C_{09:40}/C_{09:35})$。下午从 13:05 的记录重新开始，首个区间仍取本条记录的开盘价和收盘价。因此，样本只计入连续交易时段内的价格变化，隔夜和午休期间的跳变均排除在外。
+
+上午和下午各有24个五分钟区间。工具按时间戳对齐三只股票，再按固定的股票顺序排列收益。一天得到一个 $48\times 3$ 的矩阵，每行记录同一个五分钟区间内三只股票的收益，每列对应一只股票。若某只股票缺少 09:40 的记录，用它 09:45 的收益和另外两只股票 09:40 的收益配对，就会把不同区间的波动当作同步波动。因此，工具遇到缺失或重复的时间戳会停止计算。若使用外部 CSV，还应依据交易日历核对是否缺少整个交易日。
+
+\section{五分钟已实现协方差与高维问题}
+\label{sec:week11-estimator}
+\subsection{从同步收益得到当日风险矩阵}
+以两只银行股为例，把它们在同一个五分钟区间的收益相乘：同时下跌或同时上涨时，乘积为正；涨跌方向相反时，乘积为负。将一天内48个乘积相加，就得到这两只股票当天的日内已实现协方差。对每一对股票都做同样的计算，便得到整张矩阵。这里使用已对齐的五分钟行情。原论文还处理了逐笔交易时间不一致和市场微观结构噪声，本章的计算以同步采样为前提。
+
+令 $r_{d,k}$ 为日 $d$ 第 $k$ 个区间的 $N$ 维小数对数收益向量：
+\begin{equation}
+RC_d=\sum_{k=1}^{48}r_{d,k}r_{d,k}^{\mathsf T}=R_d^{\mathsf T}R_d.
+\label{eq:realized-cov}
+\end{equation}
+RC \textbf{不去均值、不除以48}，不能用默认样本协方差函数替代。
+多日累计 RC 为 $\sum_d RC_d$，日均 RC 再除以天数；HAR 读取逐日序列，不把累计矩阵当单日风险。
+\begin{lstlisting}[caption={估计工具保留逐日序列}]
+rc_report = estimate_realized_covariance.invoke({
+    "csv_path": report["csv_path"],
+    "start_date": "2025-01-02",
+    "end_date": "2025-08-29",
+    "output_json": "data/my_assets_rc.json",
+})
+# JSON: assets, daily, period_sum, period_daily_average
+\end{lstlisting}
+
+\subsection{高维矩阵为什么会奇异}
+因为 $\operatorname{rank}(RC_d)\leq48$，股票数超过48时单日 RC 必然奇异；更少股票也可能因共线性而奇异。
+估计器保留原始 RC。Cholesky 前仅在必要时加 $\delta I$，使最小特征值至少达到
+\begin{equation}
+\sqrt{\epsilon_{\mathrm{mach}}}\,\lambda_{\max}(RC_d),
+\end{equation}
+其中 $\epsilon_{\mathrm{mach}}$ 为双精度浮点机器精度。阈值随矩阵尺度自动确定，不需要客户填写或批准；工具返回修正天数与修正量。
+HAR 回归仍使用 OLS，没有岭回归惩罚。直接组合优化只要求半正定，仅消除浮点误差引起的微小负特征值。
+Fan 等第3.5节式(23)在相关矩阵上作加对角项并归一化的处理，保留个股方差，但只保证半正定\parencite{fan2012hf}。
+本章为 Cholesky 使用的协方差对角修正是数值实现选择，并非该公式的复现。
+这只是数值正定处理，不替代高维统计建模，也不意味着任意扩充股票池都有效。
+
+\section{Cholesky 因子上的 HAR 预测}
+\label{sec:week11-forecast}
+\subsection{多时间尺度上的共享斜率模型}
+Chiriac 和 Voev 用三角分解处理矩阵预测的正定性\parencite{chiriac2011}。
+原文上三角 $P_d$ 满足 $RC_d=P_d^{\mathsf T}P_d$；NumPy 使用等价的下三角
+$L_d=P_d^{\mathsf T}$。将下三角元素按固定顺序组成 $x_d\in\mathbb R^m$，$m=N(N+1)/2$。
+采用原文第2.2节式（5）的共享斜率规格：
+\begin{align}
+x_{d+1}&=a+\beta_1x_d+\beta_5\bar x_d^{(5)}+\beta_{10}\bar x_d^{(10)}+\beta_{20}\bar x_d^{(20)}+\varepsilon_{d+1},\\
+\bar x_d^{(h)}&=h^{-1}\sum_{j=0}^{h-1}x_{d-j}.
+\end{align}
+$a$ 是元素各自的截距，四个 $\beta$ 是共享标量。\textbf{窗口为1、5、10、20日}，不是1、5、22日。
+参数量为 $m+4$，无需大型 VAR。实现先逐元素沿时间去均值，再堆叠做 OLS，最后还原截距。
+目标 $x_{t+1}$ 的特征仅用截至 $t$ 的数据；\texttt{as\_of} 限制信息截止日。
+工具至少要求40个完整交易日，建议120日以上；20日窗口本身不是充分拟合样本。
+
+\subsection{矩阵重构与适用边界}
+预测向量还原为 $\widehat L_{d+1}$，得到
+\begin{equation}
+\widehat{RC}_{d+1}=\widehat L_{d+1}\widehat L_{d+1}^{\mathsf T}.
+\end{equation}
+结果半正定，三角矩阵可逆时正定；必要时再作有记录的对角修正。
+不对因子对角取 log，也不要求预测对角为正。
+非线性重构意味着因子的条件均值重构不等于矩阵精确条件均值，本章采用 plug-in 预测、不做偏差修正。
+Cholesky 还依赖股票排列；工具固定顺序保证复现，但更换股票顺序仍可能改变拟合预测。
+
+\section{从风险矩阵到股票权重}
+\label{sec:week11-optimizer}
+\subsection{高频最小方差与 gross exposure}
+客户选择预测矩阵 $\widehat{RC}_{d+1}$ 或最近日 $RC_d$，二者进入同一问题：
+\begin{equation}
+\min_w w^{\mathsf T}\Sigma w,\qquad\mathbf1^{\mathsf T}w=1,\quad\|w\|_1\leq c.
+\label{eq:gross-exposure}
+\end{equation}
+仅有协方差不能推导未来收益，高频工具不报告预期收益或夏普比率。
+$c=1$ 等价于满仓且不做空；$c=1.5$ 最多25\%空头、125\%多头；$c=2$ 最多50\%空头。
+上限不要求被用满。其误差控制解释是
+\begin{equation}
+|w^{\mathsf T}(\widehat\Sigma-\Sigma)w|\leq c^2\max_{ij}|\widehat\Sigma_{ij}-\Sigma_{ij}|.
+\end{equation}
+它限制协方差误差的放大\parencite{fan2012hf,fan2012vast}，不是市场亏损保证。
+令 $w=u-v$，$u,v\geq0$，用 $\sum_i(u_i+v_i)\leq c$ 把绝对值约束改成线性约束，交给 SLSQP。
+程序检查求解状态、净权重与 gross 可行性后才返回结果。
+
+\section{智能投资顾问 v9 的运行}
+\subsection{在量化节点登记高频工具}
+第四章的量化 Agent 已经可以下载日线、计算经典最小方差权重和调用 DCC-GARCH。第十一章通过准备函数把高频配置工具加入同一份工具清单。路由器仍把客户的量化问题写入量化子任务，客户确认服务方案之后才执行计算。
+\begin{lstlisting}[caption={扩展量化节点的工具清单}]
+from advisor_lab.ch11_portfolio import high_frequency_portfolio
+from advisor_lab.notebook_setup import prepare_analysis
+
+model, tool_agent, chat_v3, fundamental_chain = prepare_analysis(
+    extra_tools=[high_frequency_portfolio],
+    extra_instructions=instructions,
+)
+\end{lstlisting}
+随章 Notebook 中的 \texttt{instructions} 告诉模型如何选择矩阵来源。客户指定最近日 RC 时传入 \texttt{latest}，指定 HAR-Cholesky 时传入 \texttt{har}。持有期限本身不能确定方法。如果客户仍要求第十章案例中的单股上限，高频工具目前只支持总敞口约束，量化 Agent 应向客户说明并重新确认条件。
+
+\subsection{从客户方案到组合权重}
+打开 \texttt{chapter11/week11\_code.ipynb}，从准备单元开始顺序运行。本节沿用第十章代码实践中的客户林怡。她提供50万元本金，教学服务预算30积分，只委托量化分析。她指定2025年1月2日至8月29日的五分钟行情、HAR-Cholesky 方法和总敞口上限1。程序展示方案时，核对股票、日期、方法和约束是否完整，再输入“同意”。首次运行时，工具从 BaoStock 下载五分钟行情并写入本章的本地缓存；再次运行相同请求时复用缓存。教材案例使用的行情覆盖三只股票共同的161个交易日，每只股票有7728根五分钟价格柱。
+
+下表两列来自对同一份行情分别调用高频工具，仅改变矩阵来源。最近日 RC 方案把招商银行的权重压到了零附近；在 HAR 预测下，它获得约十分之一的配置。总敞口为1限制了做空，仍允许个别股票的配置金额为零。
+\begin{table}[htbp]\centering
+\caption{同一样本和约束下的下一交易日配置（百分比）}
+\begin{tabular}{lrr}\toprule
+指标 & 最近日 RC & HAR-Cholesky\\\midrule
+贵州茅台权重 & 37.77 & 41.75\\
+平安银行权重 & 62.23 & 48.18\\
+招商银行权重 & 0.00 & 10.06\\
+组合预测日内波动率 & 1.0873 & 0.8449\\\bottomrule
+\end{tabular}
+\end{table}
+以 HAR 方案为例，贵州茅台配置金额约为20.88万元。核对时用未四舍五入的权重乘以本金，再检查净权重和总敞口是否都约为1。两列波动率各自使用本列的风险矩阵计算，因此表内数值不能证明哪种方法预测得更准确。林怡计划持有五天，此处只给出首个再平衡日的日内配置。隔夜跳跃和交易成本还会影响实际持有结果。
+
+\subsection{课堂练习}
+\begin{enumerate}
+\item 将客户问题中的 HAR-Cholesky 改为最近日 RC，在新会话中确认方案。查看工具返回的调用记录，解释为什么这次可以跳过预测步骤。
+\item 把总敞口上限从1改为1.5。先算出允许的最大空头比例，再检查解是否用满额度。
+\item 留出最后十个交易日，每次仅用截至前一日的数据形成两组权重，再用同一天实际观测到的 $RC_d$ 计算各自的 $w^{\mathsf T}RC_dw$。与等权组合比较，并说明这项练习衡量的风险范围。
+\end{enumerate}
+\section{本章小结}
+五分钟收益的外积保留了同一时段不同股票之间的联动。通过最近日 RC 或 HAR-Cholesky 得到风险矩阵后，量化 Agent 在客户确认的约束下计算权重。报告中的样本截止日、矩阵来源和风险期限共同说明了这些权重所回答的问题。

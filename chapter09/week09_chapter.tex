@@ -1,0 +1,391 @@
+% !TeX root = standalone.tex
+\chapter{人机协同：工作流的暂停与恢复}
+\label{chap:week09}
+第八章的智能投资顾问 v6 已经能够通过多轮对话补全客户画像，
+并在生成收费方案后征求客户的执行许可。
+然而，这些交互都依赖于 \texttt{input()}，
+程序必须等待客户答复才能继续运行。
+在实际业务中，客户未必能够立即作出决定，
+而程序也没有必要始终处于等待状态。
+更合理的做法是让工作流暂时停止，
+待客户作出答复后，再从上次停止的位置继续执行。
+
+本章在 v6 的基础上引入 LangGraph 的检查点与中断机制，
+使客户的答复不必与工作流的运行同时发生。
+我们首先通过一个简单示例理解工作流如何暂停与恢复，
+以及检查点如何保存任务的执行状态，
+随后将这一机制应用于画像追问和方案确认，
+构建智能投资顾问 v7。
+最后，借助 SQLite 实现检查点的持久化存储，
+使尚未完成的任务能够在程序重启后继续执行。
+
+\section{工作流的中断与恢复}
+\label{sec:week09-interrupt}
+
+假设智能投资顾问为林怡生成了一份需要 10 积分的基本面分析方案，
+但林怡希望考虑之后再作决定。
+此时，画像补全、请求分类和方案生成均已完成，
+工作流只需等待她确认是否执行方案。
+
+我们希望程序能够保存当前的执行状态，
+包括林怡的画像、已经生成的方案以及任务所处的执行位置，
+然后结束本次调用。
+当林怡再次提交答复时，
+程序根据任务标识找到此前保存的状态，
+恢复工作流，并根据她的选择执行分析或结束服务，
+而不必重新完成前面的处理步骤。
+
+LangGraph 通过中断机制和检查点机制实现这一过程：
+前者用于暂停工作流并将待确认的信息交给调用方，
+后者用于保存工作流的执行状态，为后续恢复提供依据。
+
+下面通过一个最小示例演示这两个机制如何配合使用：
+我们将工作流的启动与恢复分别放在两个代码单元中，
+观察程序如何在第一次调用时暂停，
+并在第二次调用时接收客户答复、继续执行任务。
+
+\subsection{最小确认图的中断}
+
+LangGraph 使用 \texttt{interrupt()} 暂停当前任务，并把待回答的问题放入本次 \texttt{invoke()} 的结果中。
+图需要配置检查点，并通过 \texttt{thread\_id} 标识当前任务，
+才能在后续调用中定位原来的状态\parencite{lg2026interrupt09}。
+最小示例借用第七章 \texttt{FinancialAgentState} 的 \texttt{approved} 字段来观察一次回复，只注册一个确认节点。第三章的 \texttt{thread\_config()} 用于构造任务的调用配置。
+
+\begin{lstlisting}[caption={构建可以暂停的最小确认图},label={lst:week09-minimal}]
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import interrupt, Command
+from advisor_lab.ch03_memory import thread_config
+from advisor_lab.ch07_graph import FinancialAgentState
+
+
+def demo_confirm_node(state: FinancialAgentState) -> dict:
+    choice = interrupt("是否同意本次方案？请输入同意或取消。")
+    return {"approved": choice == "同意"}
+
+
+checkpointer = InMemorySaver()
+builder = StateGraph(FinancialAgentState)
+builder.add_node("confirm_plan", demo_confirm_node)
+builder.add_edge(START, "confirm_plan")
+builder.add_edge("confirm_plan", END)
+advisor_graph = builder.compile(checkpointer=checkpointer)
+
+config = thread_config("linyi_v7_example")
+result = advisor_graph.invoke({"user_input": "演示服务确认"}, config=config)
+print(result["__interrupt__"][0].value)
+\end{lstlisting}
+
+执行后，确认问题保存在返回结果的 \texttt{\_\_interrupt\_\_} 中。
+最后一行 \texttt{print()} 显示确认问题后，代码单元执行完毕。此时还没有客户答复，任务保持在等待确认的状态。
+
+\subsection{人工回复与节点恢复}
+
+收到客户选择后，使用同一个图和会话配置再次调用，
+将选择放入 \texttt{Command(\allowbreak resume=...)}。
+其中的值会成为节点内 \texttt{interrupt()} 的返回值，
+随后节点才能写入确认结果并到达终点。
+
+\begin{lstlisting}[caption={恢复原任务并读取确认结果},label={lst:week09-minimal-resume}]
+result = advisor_graph.invoke(Command(resume="同意"), config=config)
+print(result["approved"])
+\end{lstlisting}
+
+本例输出 \texttt{True}，因为提交的回复明确为“同意”。
+这段代码模拟已经取得客户选择，不代表程序可以代替客户批准方案。
+恢复时，图回到等待回复的节点，该节点的函数从第一行重新执行。再次运行到同一个 \texttt{interrupt()} 时，函数取得本次提交的回复，再向下运行。本例把确认结果写入状态。完整服务图中，此前已完成的分类和方案生成无需重做；只有客户同意后，后续基本面节点才检索文档并生成带引用的报告，量化节点才根据任务调用行情或计算工具。
+
+\section{保存与读取工作流状态}
+\label{sec:week09-state}
+
+暂停之后还能继续，依靠的是检查点保存的图状态与执行位置。
+第三章用内存检查点保存对话 Agent 的消息，第四章的工具型 Agent 也通过检查点保留会话。本章为第八章构建的整张投顾服务图配置检查点，记录已收集的画像、已生成的方案，以及当前等待客户回答的问题。
+
+\subsection{检查点与任务标识}
+
+\texttt{checkpointer} 负责保存状态，
+\texttt{thread\_id} 用于选择哪项任务的状态\parencite{lg2026persistence09}。
+编译图时传入 \texttt{checkpointer}，由它保存各步状态；启动与恢复时在调用配置中传入同一个 \texttt{thread\_id}，程序便能找到这项服务。
+
+下面新建一项等待确认的任务，再读取它的检查点。
+
+\begin{lstlisting}[caption={查看暂停时的状态与待继续节点},label={lst:week09-inspect}]
+config = thread_config("linyi_v7_pending")
+result = advisor_graph.invoke({"user_input": "另一项待确认请求"}, config=config)
+state = advisor_graph.get_state(config)
+print(state.values)
+print(state.next)
+\end{lstlisting}
+
+\texttt{state.values} 保存已经写入的字段，
+\texttt{state.next} 表示接下来要继续的节点，
+本例包含 \texttt{confirm\_plan}。
+确认问题显示在屏幕上时，客户还没有回答，确认节点也尚未返回更新。提交回复并恢复运行后，该节点才把确认结果写入状态。后面的画像追问同理：收到回复后才记录回答并增加追问次数。
+
+\subsection{任务标识与恢复范围}
+
+恢复时应沿用原来的标识，而不是重新生成方案或换一个任务。
+同一保存器中，不同标识对应不同任务的检查点。
+例如，尚未启动的任务可以读取到空状态：
+
+\begin{lstlisting}[caption={区分已有任务与尚未启动的任务},label={lst:week09-thread}]
+print(advisor_graph.get_state(thread_config("linyi_v7_other")).values)
+\end{lstlisting}
+
+当前的 \texttt{InMemorySaver} 将检查点放在程序内存中。
+只要继续使用这个保存器，就可以分次调用；
+重启内核后，内存检查点会丢失。
+本章最后再将保存器替换为 SQLite，实现本地文件保存。
+
+\section{画像追问与服务确认的中断机制}
+\label{sec:week09-service}
+
+最小示例说明了暂停与恢复的方法，
+下面将它应用到第八章的服务图。
+服务图直接沿用第八章的 \texttt{ConversationState}、画像提取链、分类与方案节点。我们只改写两个接收客户回复的节点：\texttt{ask\_profile\_node} 向客户追问缺失的画像信息，\texttt{confirm\_plan\_node} 询问是否同意收费方案。
+
+基本面分析沿用第六章的 \texttt{fundamental\_chain}，通过检索增强生成（RAG）解读知识库中的研报、财报和公告等材料，并在报告中标明来源。量化分析沿用第四章的工具。需求澄清（\texttt{clarify}）处理的是任务本身：即使画像齐全，客户仍可能没有说明希望解读报告还是计算风险指标，或同时要求两类服务。此时返回免费提示，请客户明确本次优先处理的任务，并结束本次服务。
+
+\subsection{画像追问的中断与恢复}
+
+追问节点从 \texttt{missing\_fields} 生成问题，执行到 \texttt{interrupt()} 时暂停。图外的代码读取这条追问，显示给客户。客户回答后，节点把这次输入的原话保存到 \texttt{latest\_input}。后续画像提取节点结合已有画像更新字段，同时保留整理后的分析任务 \texttt{analysis\_question}。例如，“40积分”补入服务预算，原来的材料解读任务仍供基本面节点使用。
+
+\begin{lstlisting}[caption={通过中断取得客户补充},label={lst:week09-ask}]
+def ask_profile_node(state: ConversationState) -> dict:
+    question = "\\n".join(QUESTIONS[key] for key in state.missing_fields)
+    answer = interrupt(question).strip()
+    update = {
+        "current_question": question,
+        "latest_input": answer,
+        "question_count": state.question_count + 1,
+        "path_trace": ["ask_profile"],
+    }
+    if answer in {"结束", "退出"}:
+        update["stop_reason"] = "客户结束画像补充，未进入分析。"
+    elif not answer:
+        update["stop_reason"] = "未收到补充内容，未进入分析。"
+    return update
+\end{lstlisting}
+
+计数与轨迹都在取得回复后返回，
+不会因为同一节点暂停后重新执行而重复增加。
+原有的 \texttt{after\_ask}、
+\texttt{extract\_profile\_node} 和 \texttt{after\_profile}
+继续判断结束、再次提取或进入服务流程。
+默认最多追问3轮，首次输入单独提取。最后一轮恰好补全六项画像时，图仍继续生成方案。
+
+\subsection{服务方案的确认}
+
+确认节点仍先检查服务类型和预算。
+澄清请求直接进入澄清节点，预算不足时返回未执行说明；
+只有需要客户决定的分析方案才触发中断。
+中断内容采用字典，便于展示方案名称、所需积分与预算。
+
+\begin{lstlisting}[caption={通过中断取得客户对方案的选择},label={lst:week09-confirm}]
+def confirm_plan_node(state: ConversationState) -> dict:
+    plan = state.ctx["plan"]
+    update = {"path_trace": ["confirm_plan"]}
+    if plan.route == "clarify":
+        return update
+
+    budget = state.ctx["service_budget"]
+    approved = False
+    if plan.total_fee > budget:
+        message = "积分预算不足，未执行分析。请调整预算后重新发起请求。"
+    else:
+        choice = interrupt({
+            "plan": plan.model_dump(),
+            "service_budget": budget,
+            "question": "是否执行当前方案？请输入同意或取消。",
+        })
+        approved = choice.strip() == "同意"
+        message = "本次方案未获同意，未执行分析。"
+
+    plan = plan.model_copy()
+    plan.confirmed_service_plan = "approved" if approved else "rejected"
+    update["ctx"] = {**state.ctx, "plan": plan}
+    if not approved:
+        update["result"] = {"report": message}
+    return update
+\end{lstlisting}
+
+本章沿用第五章的服务菜单：基本面分析10教学积分，量化分析30积分，需求澄清0积分。若林怡的基本面分析方案需10积分、预算为40积分，图仍会暂停等她选择。回复“同意”后，确认节点将原方案的 \texttt{confirmed\_service\_plan} 记为 \texttt{approved}，第八章的 \texttt{after\_confirm} 读取方案并返回 \texttt{fundamental}。客户取消或预算不足时，收费方案记为 \texttt{rejected}，图直接结束。
+
+\subsection{服务图的节点注册与编译}
+
+第八章函数库中的 \texttt{service\_graph\_builder()} 封装了上一章注册节点和连接条件边的代码。建图时用 \texttt{ask} 和 \texttt{confirm} 指定本章的两个节点，其余节点及连接关系沿用第八章。基本面、量化和需求澄清分别由同名分支处理；画像收集提前结束时进入 \texttt{stop\_profile}。编译时绑定内存检查点。本例的业务字典内保存了第五章的分类结果和方案对象，配套函数 \texttt{service\_serializer()} 使检查点能将它们读回原来的类型。
+
+\begin{lstlisting}[caption={为已有服务图绑定检查点},label={lst:week09-graph}]
+from langgraph.checkpoint.memory import InMemorySaver
+from advisor_lab.ch08_conversation import service_graph_builder
+from advisor_lab.ch09_interrupts import (
+    ask_profile_node, confirm_plan_node, service_serializer,
+)
+
+conversation_builder = service_graph_builder(
+    model, chat_v3, fundamental_chain,
+    ask=ask_profile_node, confirm=confirm_plan_node,
+)
+conversation_graph = conversation_builder.compile(
+    checkpointer=InMemorySaver(serde=service_serializer())
+)
+\end{lstlisting}
+
+业务路径没有增加：画像齐全后继续分类和生成方案，
+基本面与量化分析经确认后执行，需求澄清直接返回提示。
+现在的区别是，追问和确认都可以在一次图调用返回后，
+等待下一次提交回复再继续。
+
+\section{智能投资顾问 v7 的运行}
+\label{sec:week09-v7}
+
+本节用林怡的材料解读需求演示两种交互：在 Notebook 中逐轮提交回复，以及关闭 Notebook 后再打开数据库、继续一项已经生成方案的任务。
+
+\subsection{任务启动与人工回复}
+
+\texttt{invest\_advisor\_v7} 沿用 v6 的输入参数，
+只负责建立新任务并开始运行。
+后续回复通过 \texttt{Command} 提交，
+不要再次调用启动入口来代替恢复。
+
+\begin{lstlisting}[caption={启动智能投资顾问 v7},label={lst:week09-entry}]
+from advisor_lab.ch02_profile import QUESTIONS
+from advisor_lab.ch03_memory import thread_config
+
+
+def invest_advisor_v7(
+    user_input: str, thread_id: str = "linyi_v7", *, max_questions: int = 3,
+    graph=conversation_graph,
+) -> dict:
+    if not isinstance(user_input, str) or not user_input.strip():
+        raise ValueError("请用自然语言说明本次需求")
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise ValueError("会话标识不能为空")
+    if type(max_questions) is not int or max_questions < 0:
+        raise ValueError("max_questions应为非负整数")
+    initial = {
+        "user_input": user_input.strip(),
+        "thread_id": thread_id.strip(),
+        "latest_input": user_input.strip(),
+        "profile": {key: None for key in QUESTIONS},
+        "question_count": 0,
+        "max_questions": max_questions,
+        "path_trace": [],
+    }
+    config = thread_config(thread_id.strip())
+    if graph.get_state(config).created_at is not None:
+        raise ValueError("任务标识已使用，请恢复原任务或使用新标识。")
+    return graph.invoke(
+        initial,
+        config={
+            **config,
+            "recursion_limit": 20 + 3 * max_questions,
+        },
+    )
+\end{lstlisting}
+
+下面继续使用林怡的材料解读需求。启动入口默认使用内存图，SQLite 案例则显式传入绑定数据库的图。新任务使用新标识；已有任务直接进入恢复步骤。每次恢复前，下面的函数先读取保存的问题。若要补全画像，就显示还需提供哪些信息；若要确认方案，就显示方案名称、费用和预算。客户输入答复后，函数将答复放入 \texttt{Command(resume=...)} 提交给图。
+
+\begin{lstlisting}[caption={展示当前问题并提交人工回复},label={lst:week09-resume-service}]
+def show_question(value):
+    if isinstance(value, str):
+        print("顾问：", value)
+    else:
+        plan = value["plan"]
+        print(f"服务方案：{plan['name']}，所需 {plan['total_fee']} 积分，"
+              f"本次预算 {value['service_budget']} 积分。")
+        print(value["question"])
+
+
+def resume_service(graph, config):
+    state = graph.get_state(config)
+    if state.created_at is None:
+        raise ValueError("未找到任务，请核对数据库文件和任务标识。")
+    while state.interrupts:
+        show_question(state.interrupts[0].value)
+        answer = input("客户：")
+        graph.invoke(Command(resume=answer), config=config)
+        state = graph.get_state(config)
+    return state.values
+\end{lstlisting}
+
+\begin{lstlisting}[caption={运行画像补全与服务确认},label={lst:week09-demo}]
+CUSTOMER_INPUT = (
+    "你好，我叫林怡，有50万元用于投资，计划持有三年。"
+    "想根据已有文档总结科技类ETF的集中度风险，并标明依据。"
+    "请先告诉我服务内容和费用，不要自动执行分析。"
+)
+thread_id = "linyi_v7_case"
+invest_advisor_v7(CUSTOMER_INPUT, thread_id=thread_id)
+result = resume_service(conversation_graph, thread_config(thread_id))
+print("最终画像：", result["profile"])
+print("运行轨迹：", result["path_trace"])
+print("处理结果：", result["result"])
+\end{lstlisting}
+
+画像追问时，可以补充“我的风险偏好是稳健，
+希望分析科创50ETF，教学服务预算40积分”。
+看到实际方案后，再选择同意或取消。
+本例仍使用 \texttt{input()} 接收终端文字，
+但它已经移到图的外部；
+等待输入之前，图调用已经返回。
+因此也可以稍后在另一个单元中提交回复，而无需把整个图留在节点内等待。
+
+运行时，应检查补充前已知的字段是否保留，
+取消或预算不足时是否跳过专业分析，
+同意后是否只执行方案对应的一条路径。
+基本面结果继续核对引用，量化结果继续核对工具记录，
+图顺利恢复并不表示分析内容一定正确。
+
+\subsection{SQLite 检查点与跨次恢复}
+
+如果希望重启程序后继续原来的任务，
+可以将内存保存器替换为 \texttt{SqliteSaver}，
+将检查点保存到本地 SQLite 文件\parencite{lg2026sqlite09}。
+为观察恢复后看到的是否为原方案，本例一次给齐六项画像，并明确要求先报价。若生成基本面方案，图会在确认节点暂停。配套函数 \texttt{sqlite\_service\_graph()} 打开数据库连接，用同一套业务对象序列化配置构建 \texttt{SqliteSaver}，然后将它绑定到服务图。退出 \texttt{with} 块时关闭连接。
+
+\begin{lstlisting}[caption={绑定 SQLite 检查点并管理连接},label={lst:week09-sqlite-saver}]
+import sqlite3
+from contextlib import closing, contextmanager
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+@contextmanager
+def sqlite_service_graph(builder, filename):
+    with closing(sqlite3.connect(filename, check_same_thread=False)) as conn:
+        saver = SqliteSaver(conn, serde=service_serializer())
+        yield builder.compile(checkpointer=saver)
+\end{lstlisting}
+
+下面的启动单元在连接打开时运行服务，显示第一个待回答的问题，然后退出。此时可以关闭 Notebook。
+
+\begin{lstlisting}[caption={将待处理任务保存到本地},label={lst:week09-sqlite-start}]
+from advisor_lab.ch09_interrupts import sqlite_service_graph
+
+with sqlite_service_graph(conversation_builder, "week09_checkpoints.sqlite") as graph:
+    result = invest_advisor_v7(
+        "我叫林怡，风险偏好稳健，本金50万元，持有三年，服务预算40积分。"
+        "请根据文档解释科创50ETF的集中度风险并标明依据，先告诉我费用。",
+        thread_id="linyi_v7_saved", graph=graph,
+    )
+    if result.get("__interrupt__"):
+        show_question(result["__interrupt__"][0].value)
+    else:
+        print(result["result"])
+\end{lstlisting}
+
+稍后重新打开同一文件，使用同一个任务标识读取检查点。如果上次停在确认环节，运行下面的恢复单元就会看到原方案的名称、费用和预算，客户可以据此选择。若还有画像信息待补充，首先展示上次保存的追问。重启内核后，只需重建模型、节点与图构建器，再运行恢复单元。
+
+\begin{lstlisting}[caption={重新打开文件并继续已有任务},label={lst:week09-sqlite-resume}]
+with sqlite_service_graph(conversation_builder, "week09_checkpoints.sqlite") as graph:
+    config = thread_config("linyi_v7_saved")
+    result = resume_service(graph, config)
+    print("运行轨迹：", result["path_trace"])
+    print("处理结果：", result["result"])
+\end{lstlisting}
+
+恢复与后续调用都应放在 \texttt{with} 块内，
+此时数据库连接才保持打开。
+SQLite 保存的是本次投顾服务的画像、任务、方案和等待位置。量化 Agent 的消息历史仍由第四章为它配置的内存检查点管理。
+
+\section{本章小结}
+第八章在节点内等待客户输入。第九章允许先显示问题、结束本次调用，等客户答复后再用同一任务标识继续。画像追问和方案确认都可以暂停，恢复时沿用已经收集的信息和已经展示的方案。将检查点保存在 SQLite 文件后，客户即使关闭 Notebook，也可以在下次打开时查看原来的问题或方案，再决定如何回复。
