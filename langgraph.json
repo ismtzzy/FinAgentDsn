@@ -1,0 +1,40 @@
+{
+  "dependencies": [
+    ".",
+    "langchain>=1,<2",
+    "langgraph>=1,<2",
+    "langchain-openai",
+    "langchain-community",
+    "langchain-text-splitters",
+    "langgraph-checkpoint-sqlite",
+    "python-dotenv",
+    "numpy",
+    "pandas",
+    "scipy",
+    "arch",
+    "baostock",
+    "faiss-cpu",
+    "pypdf"
+  ],
+  "graphs": {
+    "advisor_v10": "advisor_lab.ch12_deployment:make_graph"
+  },
+  "checkpointer": {
+    "serde": {
+      "allowed_json_modules": [
+        [
+          "advisor_lab",
+          "ch10_collaboration",
+          "RouteResult"
+        ],
+        [
+          "advisor_lab",
+          "ch10_collaboration",
+          "ServicePlan"
+        ]
+      ],
+      "pickle_fallback": false
+    }
+  },
+  "python_version": "3.11"
+}

@@ -111,7 +111,7 @@ def build_service(model, fundamental_chain, *, checkpointer=None):
 
 @lru_cache(maxsize=1)
 def _components():
-    load_dotenv(CHAPTER / ".env")
+    load_dotenv(CHAPTER.parent / ".env")
     model, _, _, fundamental_chain = prepare_analysis()
     return model, fundamental_chain
 
